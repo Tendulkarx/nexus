@@ -8,6 +8,7 @@ export async function openSettingsWindow(): Promise<void> {
   if (settingsWindow && !settingsWindow.isDestroyed()) {
     logger.debug("settings", "Settings window already exists, showing it");
     settingsWindow.show();
+    settingsWindow.focus();
     return;
   }
 
@@ -32,6 +33,7 @@ export async function openSettingsWindow(): Promise<void> {
       preload: getPreloadPath(),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
 
@@ -50,5 +52,5 @@ export async function openSettingsWindow(): Promise<void> {
 }
 
 export function getSettingsWindow(): BrowserWindow | null {
-  return settingsWindow;
+  return settingsWindow && !settingsWindow.isDestroyed() ? settingsWindow : null;
 }

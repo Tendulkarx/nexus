@@ -49,6 +49,15 @@ export class PtyChannel extends EventEmitter implements TerminalChannel {
     if (this.exited) return;
     this.pty.kill();
   }
+
+  /** Flow control: stops reading the pty, so a flood of output blocks the program writing it. */
+  pause(): void {
+    if (!this.exited) this.pty.pause();
+  }
+
+  resume(): void {
+    if (!this.exited) this.pty.resume();
+  }
 }
 
 /** The user's login shell: $SHELL, falling back to zsh (the macOS default). */

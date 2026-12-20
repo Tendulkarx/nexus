@@ -4,14 +4,16 @@
  * its own UDP socket (its "TID"), as the RFC requires. Lock-step with a 2 s
  * retransmit, 5 tries per block. Uploads (WRQ) are refused unless allowWrites
  * is on, and are written to a temp file that replaces the target only once
- * the whole file has arrived.
+ * the whole file has arrived. Files are streamed block by block through a file
+ * handle in both directions (never held whole in memory), and at most
+ * MAX_CONCURRENT_TRANSFERS run at once; extra requests get a "busy" error.
  */
 import * as dgram from "dgram";
 import { promises as fs } from "fs";
 import * as path from "path";
 
 import { OutsideRootError, resolveExisting, resolveForWrite } from "./path-safety.js";
-import { ackPacket, BLOCK_SIZE, dataPacket, ERR, errorPacket, OP, parsePacket, splitBlocks } from "./tftp-packets.js";
+import { ackPacket, BLOCK_SIZE, dataPacket, ERR, errorPacket, OP, parsePacket } from "./tftp-packets.js";
 
 import type { RunningServer, ServerStarter } from "./types.js";
 
@@ -19,6 +21,8 @@ const RETRY_MS = 2_000;
 const MAX_TRIES = 5;
 /** Block numbers are 16-bit; a client that doesn't roll over can't take more than this. */
 const MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
+/** Transfers (each with its own socket and open file) allowed at once. */
+export const MAX_CONCURRENT_TRANSFERS = 16;
 
 interface Peer {
   address: string;
@@ -98,15 +102,20 @@ function isAck(block: number) {
   };
 }
 
-async function sendFile(socket: dgram.Socket, peer: Peer, content: Buffer): Promise<void> {
-  const blocks = splitBlocks(content);
-  for (let i = 0; i < blocks.length; i++) {
-    await exchange(socket, peer, dataPacket(i + 1, blocks[i]), isAck(i + 1));
+/** Sends a file block by block from its handle. A file that's an exact multiple of 512 ends with an empty block, per the RFC. Returns bytes sent. */
+async function sendFile(socket: dgram.Socket, peer: Peer, fh: fs.FileHandle): Promise<number> {
+  let sent = 0;
+  for (let block = 1; ; block++) {
+    const buf = Buffer.alloc(BLOCK_SIZE);
+    const { bytesRead } = await fh.read(buf, 0, BLOCK_SIZE, sent);
+    await exchange(socket, peer, dataPacket(block, buf.subarray(0, bytesRead)), isAck(block));
+    sent += bytesRead;
+    if (bytesRead < BLOCK_SIZE) return sent;
   }
 }
 
-async function receiveFile(socket: dgram.Socket, peer: Peer): Promise<Buffer> {
-  const chunks: Buffer[] = [];
+/** Receives an upload straight into `fh`. Returns bytes received. */
+async function receiveFile(socket: dgram.Socket, peer: Peer, fh: fs.FileHandle): Promise<number> {
   let received = 0;
   let expected = 1;
   let ack = ackPacket(0);
@@ -122,13 +131,13 @@ async function receiveFile(socket: dgram.Socket, peer: Peer): Promise<Buffer> {
       return p.op === OP.DATA && p.block === (expected & 0xffff);
     });
     const packet = parsePacket(reply) as { op: typeof OP.DATA; block: number; data: Buffer };
+    if (received + packet.data.length > MAX_UPLOAD_BYTES) throw new Error("upload too large");
+    if (packet.data.length > 0) await fh.write(packet.data, 0, packet.data.length, received);
     received += packet.data.length;
-    if (received > MAX_UPLOAD_BYTES) throw new Error("upload too large");
-    chunks.push(packet.data);
     ack = ackPacket(expected);
     if (packet.data.length < BLOCK_SIZE) {
       await sendAndFlush(socket, peer, ack);
-      return Buffer.concat(chunks);
+      return received;
     }
     expected++;
   }
@@ -139,57 +148,97 @@ export const startTftpServer: ServerStarter = async ({ config, host, log }) => {
   const listener = dgram.createSocket("udp4");
   const transfers = new Set<dgram.Socket>();
 
+  let inFlight = 0;
+
   async function handle(msg: Buffer, peer: Peer) {
-    const socket = await openTransferSocket(host);
-    transfers.add(socket);
     const who = `${peer.address}:${peer.port}`;
+    if (inFlight >= MAX_CONCURRENT_TRANSFERS) {
+      log(`${who} refused: too many transfers at once`);
+      listener.send(errorPacket(ERR.NOT_DEFINED, "Server busy, try again"), peer.port, peer.address);
+      return;
+    }
+    inFlight++;
+    let socket: dgram.Socket | null = null;
+    try {
+      // Inside the try: a socket that can't be opened ends this request, not the server.
+      socket = await openTransferSocket(host);
+      transfers.add(socket);
+      await serve(socket, msg, peer, who);
+    } catch (err) {
+      log(`${who} transfer failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      inFlight--;
+      // stop() may already have closed it.
+      if (socket && transfers.delete(socket)) socket.close();
+    }
+  }
+
+  async function serve(socket: dgram.Socket, msg: Buffer, peer: Peer, who: string) {
     const fail = async (code: number, message: string) => {
       log(`${who} ${message}`);
       await sendAndFlush(socket, peer, errorPacket(code, message));
     };
-    try {
-      const request = parsePacket(msg);
-      if (request.op !== OP.RRQ && request.op !== OP.WRQ)
-        return await fail(ERR.ILLEGAL_OPERATION, "Expected a read or write request");
-      if (request.mode === "mail") return await fail(ERR.ILLEGAL_OPERATION, "Mail mode isn't supported");
-
-      if (request.op === OP.RRQ) {
-        let target: string;
-        try {
-          target = await resolveExisting(root, request.filename);
-        } catch (err) {
-          return await fail(
-            err instanceof OutsideRootError ? ERR.ACCESS_VIOLATION : ERR.FILE_NOT_FOUND,
-            `No such file: ${request.filename}`,
-          );
-        }
-        const content = await fs.readFile(target).catch(() => null);
-        if (!content) return await fail(ERR.FILE_NOT_FOUND, `Can't read ${request.filename}`);
-        log(`${who} reading ${request.filename} (${content.length} bytes)`);
-        await sendFile(socket, peer, content);
-        log(`${who} sent ${request.filename}`);
-      } else {
-        if (!config.allowWrites)
-          return await fail(ERR.ACCESS_VIOLATION, `Upload of ${request.filename} refused (uploads are off)`);
-        let target: string;
-        try {
-          target = await resolveForWrite(root, request.filename);
-        } catch {
-          return await fail(ERR.ACCESS_VIOLATION, `Can't write ${request.filename}`);
-        }
-        log(`${who} uploading ${request.filename}`);
-        const content = await receiveFile(socket, peer);
-        const temp = path.join(path.dirname(target), `.${path.basename(target)}.nexus-upload`);
-        await fs.writeFile(temp, content);
-        await fs.rename(temp, target);
-        log(`${who} saved ${request.filename} (${content.length} bytes)`);
+    const request = (() => {
+      try {
+        return parsePacket(msg);
+      } catch {
+        return null;
       }
-    } catch (err) {
-      log(`${who} transfer failed: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      // stop() may already have closed it.
-      if (transfers.delete(socket)) socket.close();
+    })();
+    if (!request || (request.op !== OP.RRQ && request.op !== OP.WRQ))
+      return fail(ERR.ILLEGAL_OPERATION, "Expected a read or write request");
+    if (request.mode === "mail") return fail(ERR.ILLEGAL_OPERATION, "Mail mode isn't supported");
+
+    if (request.op === OP.RRQ) {
+      let target: string;
+      try {
+        target = await resolveExisting(root, request.filename);
+      } catch (err) {
+        return fail(
+          err instanceof OutsideRootError ? ERR.ACCESS_VIOLATION : ERR.FILE_NOT_FOUND,
+          `No such file: ${request.filename}`,
+        );
+      }
+      const fh = await fs.open(target, "r").catch(() => null);
+      if (!fh) return fail(ERR.FILE_NOT_FOUND, `Can't read ${request.filename}`);
+      try {
+        const st = await fh.stat();
+        if (!st.isFile()) return await fail(ERR.FILE_NOT_FOUND, `Can't read ${request.filename}`);
+        log(`${who} reading ${request.filename} (${st.size} bytes)`);
+        await sendFile(socket, peer, fh);
+        log(`${who} sent ${request.filename}`);
+      } finally {
+        await fh.close().catch(() => undefined);
+      }
+      return;
     }
+
+    if (!config.allowWrites) return fail(ERR.ACCESS_VIOLATION, `Upload of ${request.filename} refused (uploads are off)`);
+    let target: string;
+    try {
+      target = await resolveForWrite(root, request.filename);
+    } catch {
+      return fail(ERR.ACCESS_VIOLATION, `Can't write ${request.filename}`);
+    }
+    log(`${who} uploading ${request.filename}`);
+    const temp = path.join(path.dirname(target), `.${path.basename(target)}.${process.pid}-${peer.port}.nexus-upload`);
+    const fh = await fs.open(temp, "w");
+    let size: number;
+    try {
+      size = await receiveFile(socket, peer, fh);
+      await fh.close();
+    } catch (err) {
+      await fh.close().catch(() => undefined);
+      await fs.rm(temp, { force: true }).catch(() => undefined);
+      throw err;
+    }
+    try {
+      await fs.rename(temp, target);
+    } catch (err) {
+      await fs.rm(temp, { force: true }).catch(() => undefined);
+      throw err;
+    }
+    log(`${who} saved ${request.filename} (${size} bytes)`);
   }
 
   listener.on("message", (msg, rinfo) => void handle(msg, { address: rinfo.address, port: rinfo.port }));

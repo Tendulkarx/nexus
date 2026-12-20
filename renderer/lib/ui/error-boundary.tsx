@@ -1,4 +1,5 @@
-import { Button } from "./primitives";
+import { errorMessage } from "@shared/error-message";
+import { ErrorState } from "./error-state";
 
 interface ErrorBoundaryViewProps {
   error?: unknown;
@@ -7,16 +8,11 @@ interface ErrorBoundaryViewProps {
 
 /** Route-level error fallback. */
 export function ErrorBoundaryView({ error, reset }: ErrorBoundaryViewProps) {
-  const message = error instanceof Error ? error.message : String(error ?? "Something went wrong");
   return (
-    <div className="h-full flex flex-col items-center justify-center gap-3 p-6 text-center">
-      <p className="text-sm font-semibold text-primary">Something went wrong</p>
-      <p className="text-xs text-secondary max-w-sm">{message}</p>
-      {reset && (
-        <Button variant="accent" onClick={reset}>
-          Try again
-        </Button>
-      )}
-    </div>
+    <ErrorState
+      title="Something went wrong"
+      detail={error === undefined ? undefined : errorMessage(error)}
+      onRetry={reset}
+    />
   );
 }

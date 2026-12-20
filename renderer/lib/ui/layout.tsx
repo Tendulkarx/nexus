@@ -1,7 +1,7 @@
 import * as React from "react";
 import { PanelGroup as Rx, Panel as RxPanel, PanelResizeHandle } from "react-resizable-panels";
 import { cn } from "../cn";
-import { Input } from "./primitives";
+import { Input, focusRing } from "./primitives";
 import { FieldControlIdContext } from "./field-context";
 
 // ── SplitView (persisted sidebar + main content) ────────────────────────
@@ -34,7 +34,10 @@ export function SplitView({
         {sidebar}
       </RxPanel>
       <PanelResizeHandle className="w-px bg-separator hover:bg-accent/50 transition-colors" />
-      <RxPanel className="min-w-0">{children}</RxPanel>
+      {/* Opaque even where the window shows vibrancy behind a translucent sidebar (styles.css). */}
+      <RxPanel className="min-w-0" data-opaque-content="">
+        {children}
+      </RxPanel>
     </Rx>
   );
 }
@@ -138,6 +141,7 @@ export function SidebarListItem<T>({ item, icon, title, accessory }: SidebarList
       onClick={() => ctx.onSelectedItemChange(item)}
       className={cn(
         "flex items-center gap-2 rounded-medium px-2 py-1.5 text-sm text-left transition-colors",
+        focusRing,
         selected ? "bg-accent/15 text-accent" : "text-secondary hover:bg-control-subtle hover:text-primary",
       )}
     >
@@ -155,9 +159,11 @@ interface EmptyStateProps {
   description?: string;
   actions?: React.ReactNode;
   placement?: "center" | "top";
+  /** A Lucide icon component (or any icon element type), drawn above the title. */
+  icon?: React.ComponentType<{ className?: string }>;
 }
 
-export function EmptyState({ title, description, actions, placement = "center" }: EmptyStateProps) {
+export function EmptyState({ title, description, actions, placement = "center", icon: Icon }: EmptyStateProps) {
   return (
     <div
       className={cn(
@@ -165,6 +171,7 @@ export function EmptyState({ title, description, actions, placement = "center" }
         placement === "center" ? "h-full justify-center" : "justify-start",
       )}
     >
+      {Icon && <Icon className="mb-1 size-8 text-tertiary" aria-hidden="true" />}
       <p className="text-sm font-medium text-primary">{title}</p>
       {description && <p className="text-xs text-secondary max-w-xs">{description}</p>}
       {actions && <div className="mt-2">{actions}</div>}
@@ -211,10 +218,28 @@ interface FieldProps extends React.HTMLAttributes<HTMLDivElement> {
   label?: string;
   description?: string;
   orientation?: "horizontal" | "vertical";
+  /** Validation message shown under the control (and announced). Mark the control aria-invalid yourself. */
+  error?: string | null;
+  /** Extra classes for the label (e.g. a compact text-xs label in tool forms). */
+  labelClassName?: string;
 }
 
-export function Field({ label, description, orientation = "vertical", className, children, ...props }: FieldProps) {
+export function Field({
+  label,
+  description,
+  orientation = "vertical",
+  error,
+  labelClassName,
+  className,
+  children,
+  ...props
+}: FieldProps) {
   const controlId = React.useId();
+  const errorText = error ? (
+    <p role="alert" className="mt-1 text-xs text-destructive">
+      {error}
+    </p>
+  ) : null;
   return (
     <div
       className={cn("flex gap-2 py-2", orientation === "horizontal" ? "flex-row items-center" : "flex-col", className)}
@@ -223,15 +248,21 @@ export function Field({ label, description, orientation = "vertical", className,
       {label ? (
         <>
           <FieldContent className={orientation === "horizontal" ? "w-32 shrink-0" : undefined}>
-            <FieldLabel htmlFor={controlId}>{label}</FieldLabel>
+            <FieldLabel htmlFor={controlId} className={labelClassName}>
+              {label}
+            </FieldLabel>
             {description && <p className="text-xs text-tertiary">{description}</p>}
           </FieldContent>
           <div className="flex-1 min-w-0">
             <FieldControlIdContext.Provider value={controlId}>{children}</FieldControlIdContext.Provider>
+            {errorText}
           </div>
         </>
       ) : (
-        children
+        <>
+          {children}
+          {errorText}
+        </>
       )}
     </div>
   );

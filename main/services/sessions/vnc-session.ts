@@ -7,8 +7,10 @@
  */
 import * as net from "net";
 
+import { NO_SIGN_IN_FACTORY, type SignInFactory } from "./ssh-auth.js";
 import { connectViaJumpHost } from "./ssh-connect.js";
 
+import type { PromptTarget } from "../auth-prompts.js";
 import type { ConnectionProfile, SessionInfo, VncCredentials } from "@shared/ipc-contract";
 import type { Duplex } from "stream";
 import type { Client } from "ssh2";
@@ -58,6 +60,8 @@ export class VncSession {
     private readonly profile: ConnectionProfile,
     private readonly secret: string | null,
     private readonly jumpSecret: string | null,
+    /** The jump host may ask for MFA codes or a missing password; asked in the window opening the viewer. */
+    private readonly signInFor: SignInFactory = NO_SIGN_IN_FACTORY,
   ) {
     if (profile.protocol !== "vnc") throw new Error(`VncSession created for ${profile.protocol}`);
     this.info = {
@@ -78,12 +82,12 @@ export class VncSession {
   }
 
   /** Opens a connected stream to the VNC server. Each viewer (reconnect) gets its own. */
-  async openStream(): Promise<Duplex> {
+  async openStream(opener: PromptTarget | null = null): Promise<Duplex> {
     const host = this.profile.host;
     const port = this.profile.port || 5900;
     let stream: Duplex;
     if (this.profile.jumpHost) {
-      const jump = await connectViaJumpHost(this.profile.jumpHost, this.jumpSecret, host, port);
+      const jump = await connectViaJumpHost(this.profile.jumpHost, this.jumpSecret, host, port, this.signInFor(opener));
       this.jumpClients.add(jump.client);
       jump.sock.on("close", () => {
         jump.client.end();

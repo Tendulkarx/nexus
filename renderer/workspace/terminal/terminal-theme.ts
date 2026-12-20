@@ -34,3 +34,16 @@ export const OB_DARK_THEME: ITheme = {
   brightCyan: "#93a1a1",
   brightWhite: "#fdf6e3",
 };
+
+/**
+ * Find-bar match highlights (@xterm/addon-search), from the same palette. Decorations take
+ * #RRGGBB only. Matches get the muted Solarized grey; the current one the orange, ringed in yellow.
+ */
+export const SEARCH_DECORATIONS = {
+  matchBackground: "#586e75",
+  matchBorder: "#839496",
+  matchOverviewRuler: "#f1fa8c",
+  activeMatchBackground: "#cb4b16",
+  activeMatchBorder: "#f1fa8c",
+  activeMatchColorOverviewRuler: "#cb4b16",
+};

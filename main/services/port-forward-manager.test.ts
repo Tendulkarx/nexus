@@ -5,7 +5,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 const emitToRenderer = vi.fn();
 vi.mock("./ipc-emitter.js", () => ({ emitToRenderer }));
 
-const sessionManager = { getSsh: vi.fn() };
+const sessionManager = { getSsh: vi.fn(), has: vi.fn(() => true) };
 vi.mock("./session-manager.js", () => ({ sessionManager }));
 
 const { portForwardManager } = await import("./port-forward-manager.js");
@@ -39,15 +39,6 @@ describe("PortForwardManager", () => {
     for (const rule of portForwardManager.list("s1")) {
       await portForwardManager.stop(rule.id);
     }
-  });
-
-  it("rejects dynamic (SOCKS) forwarding as not implemented, without touching the session", async () => {
-    sessionManager.getSsh.mockReturnValue({});
-
-    await expect(
-      portForwardManager.start({ sessionId: "s1", type: "dynamic", srcPort: 0 }),
-    ).rejects.toThrow(/not implemented/);
-    expect(portForwardManager.list("s1")).toHaveLength(0);
   });
 
   it("local forward requires a destination host and port", async () => {
@@ -183,5 +174,169 @@ describe("PortForwardManager", () => {
 
     await portForwardManager.stop(ruleA.id);
     await portForwardManager.stop(ruleB.id);
+  });
+
+  it("stop() doesn't wait for open tunnelled connections; it closes them", async () => {
+    sessionManager.getSsh.mockReturnValue({
+      forwardOut: vi.fn(async (_srcHost: string, _srcPort: number, dstHost: string, dstPort: number) =>
+        net.connect(dstPort, dstHost),
+      ),
+    });
+    const rule = await portForwardManager.start({
+      sessionId: "s1",
+      type: "local",
+      srcPort: 0,
+      dstHost: "127.0.0.1",
+      dstPort: echo.port,
+    });
+    const client = net.connect(rule.srcPort, rule.srcHost);
+    await once(client, "connect");
+    client.write("x");
+    await once(client, "data");
+
+    const closed = once(client, "close");
+    await portForwardManager.stop(rule.id); // would hang here if the open connection kept server.close() waiting
+    await closed;
+  });
+
+  describe("dynamic (SOCKS5)", () => {
+    /** Reads exactly n bytes from the socket. */
+    function read(socket: net.Socket, n: number): Promise<Buffer> {
+      return new Promise((resolve, reject) => {
+        let buf = Buffer.alloc(0);
+        const onData = (chunk: Buffer) => {
+          buf = Buffer.concat([buf, chunk]);
+          if (buf.length >= n) {
+            socket.removeListener("data", onData);
+            resolve(buf.subarray(0, n));
+          }
+        };
+        socket.on("data", onData);
+        socket.once("close", () => reject(new Error(`closed after ${buf.length} of ${n} bytes`)));
+      });
+    }
+
+    const ipv4Connect = (port: number) => Buffer.from([5, 1, 0, 1, 127, 0, 0, 1, port >> 8, port & 0xff]);
+
+    function fakeSession() {
+      return {
+        forwardOut: vi.fn(async (_srcHost: string, _srcPort: number, dstHost: string, dstPort: number) =>
+          net.connect(dstPort, dstHost),
+        ),
+      };
+    }
+
+    async function startSocks(session: unknown) {
+      sessionManager.getSsh.mockReturnValue(session);
+      return portForwardManager.start({ sessionId: "s1", type: "dynamic", srcPort: 0 });
+    }
+
+    it("listens on 127.0.0.1, negotiates no-auth, CONNECTs through forwardOut and pipes data both ways", async () => {
+      const session = fakeSession();
+      const rule = await startSocks(session);
+      expect(rule).toMatchObject({ state: "listening", srcHost: "127.0.0.1", dstHost: null, dstPort: null });
+
+      const client = net.connect(rule.srcPort, "127.0.0.1");
+      await once(client, "connect");
+      client.write(Buffer.from([5, 1]));
+      client.write(Buffer.from([0])); // greeting split across packets
+      expect(await read(client, 2)).toEqual(Buffer.from([5, 0]));
+      const request = ipv4Connect(echo.port);
+      client.write(request.subarray(0, 3));
+      client.write(request.subarray(3));
+      expect(await read(client, 10)).toEqual(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]));
+      client.write("hello");
+      expect((await read(client, 5)).toString()).toBe("hello");
+
+      expect(session.forwardOut).toHaveBeenCalledWith(expect.any(String), expect.any(Number), "127.0.0.1", echo.port);
+      expect(rule.connectionCount).toBe(1);
+      expect(rule.bytesOut).toBe(5);
+      expect(rule.bytesIn).toBe(5);
+
+      const closed = once(client, "close");
+      await portForwardManager.stop(rule.id); // closes the open SOCKS connection instead of hanging
+      await closed;
+    });
+
+    it("handles a client that sends greeting, request and data at once without waiting", async () => {
+      const rule = await startSocks(fakeSession());
+      const client = net.connect(rule.srcPort, "127.0.0.1");
+      await once(client, "connect");
+      client.write(Buffer.concat([Buffer.from([5, 1, 0]), ipv4Connect(echo.port), Buffer.from("early")]));
+      expect(await read(client, 2 + 10 + 5)).toEqual(
+        Buffer.concat([Buffer.from([5, 0]), Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]), Buffer.from("early")]),
+      );
+      client.destroy();
+    });
+
+    it("replies 'connection refused' when the server can't reach the destination, then closes", async () => {
+      const session = {
+        forwardOut: vi.fn(async () => {
+          throw Object.assign(new Error("(SSH) Channel open failure: Connection refused"), { reason: 2 });
+        }),
+      };
+      const rule = await startSocks(session);
+      const client = net.connect(rule.srcPort, "127.0.0.1");
+      await once(client, "connect");
+      client.write(Buffer.concat([Buffer.from([5, 1, 0]), ipv4Connect(9)]));
+      const reply = await read(client, 12);
+      expect(reply[3]).toBe(5); // REP = connection refused
+      await once(client, "close");
+      expect(rule.connectionCount).toBe(0);
+    });
+
+    it("refuses BIND with 'command not supported' and doesn't open a channel", async () => {
+      const session = fakeSession();
+      const rule = await startSocks(session);
+      const client = net.connect(rule.srcPort, "127.0.0.1");
+      await once(client, "connect");
+      client.write(Buffer.from([5, 1, 0, 5, 2, 0, 1, 127, 0, 0, 1, 0, 80]));
+      const reply = await read(client, 12);
+      expect(reply[3]).toBe(7);
+      await once(client, "close");
+      expect(session.forwardOut).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("start options and races", () => {
+    let blocker: net.Server;
+    let busyPort: number;
+    beforeEach(async () => {
+      blocker = net.createServer();
+      await new Promise<void>((resolve) => blocker.listen(0, "127.0.0.1", resolve));
+      busyPort = (blocker.address() as net.AddressInfo).port;
+    });
+    afterEach(async () => {
+      await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    });
+
+    it("throws when the port is taken; with keepOnError keeps the rule in state 'error' and announces it", async () => {
+      sessionManager.getSsh.mockReturnValue({ forwardOut: vi.fn() });
+      await expect(portForwardManager.start({ sessionId: "s1", type: "dynamic", srcPort: busyPort })).rejects.toThrow(/EADDRINUSE/);
+      expect(portForwardManager.list("s1")).toHaveLength(0);
+
+      const rule = await portForwardManager.start({ sessionId: "s1", type: "dynamic", srcPort: busyPort }, { keepOnError: true });
+      expect(rule.state).toBe("error");
+      expect(rule.error).toMatch(/EADDRINUSE/);
+      expect(portForwardManager.list("s1").map((r) => r.id)).toEqual([rule.id]);
+      expect(emitToRenderer).toHaveBeenCalledWith("portForward:update", { rule });
+    });
+
+    it("keepOnError still throws when there is no such session", async () => {
+      sessionManager.getSsh.mockImplementation(() => {
+        throw new Error("No active session: s1");
+      });
+      await expect(
+        portForwardManager.start({ sessionId: "s1", type: "dynamic", srcPort: 0 }, { keepOnError: true }),
+      ).rejects.toThrow(/No active session/);
+      expect(portForwardManager.list("s1")).toHaveLength(0);
+    });
+
+    it("tears the listener down if the session closed while the forward was starting", async () => {
+      sessionManager.getSsh.mockReturnValue({ forwardOut: vi.fn() });
+      sessionManager.has.mockReturnValueOnce(false);
+      await expect(portForwardManager.start({ sessionId: "s1", type: "dynamic", srcPort: 0 })).rejects.toThrow(/closed before/);
+      expect(portForwardManager.list("s1")).toHaveLength(0);
+    });
   });
 });

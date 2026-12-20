@@ -88,12 +88,18 @@ to an `rdp` profile touches it.
 - `src/display_types.h` — the `FrameCallback`/`DisplayStatusCallback`
   typedefs shared between `display_session.mm` and the backend.
 
-Electron's main process pumps Cocoa's run loop and Node's libuv loop on the
-same OS thread, so `dispatch_async(dispatch_get_main_queue(), ...)` — used to
-hop off the RDP backend's worker thread before touching AppKit or calling
-back into JS — lands on the same thread Node/V8 is already running on. That's
-why `addon.mm` calls back into JS directly rather than using a
-`Napi::ThreadSafeFunction`.
+Threading model: each session's FreeRDP instance is created, used and freed
+only on its own detached worker thread, which holds a `shared_ptr` to the
+backend so it outlives the view. Nothing on the JS/Cocoa main thread ever
+`join()`s the worker. `Stop()` sets `stopRequested_` (every condition-variable
+wait checks it), calls `freerdp_abort_connect_context` under `instanceMutex_`,
+and wakes the event loop. Input, resize and stop reach the worker through
+locked state plus a wake-up event; the view holds a `shared_ptr` input sink
+that `Disconnect()` clears synchronously, so late input can't touch freed
+memory. Status and certificate callbacks reach JS through
+`Napi::ThreadSafeFunction` (`JsBridge` in `addon.mm`), released when the
+session is destroyed. Frames never go to JS: the worker keeps the latest frame
+and schedules at most one main-queue paint at a time.
 
 ## Known gaps / real follow-up work
 

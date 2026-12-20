@@ -26,48 +26,24 @@ import {
 } from "lucide-react";
 import { ipc } from "@renderer/lib/ipc";
 import { getPreferences } from "@renderer/lib/preferences";
+import { useNativeOverlay } from "@renderer/lib/native-overlay-store";
 import { eventMatches } from "@shared/shortcuts";
-import { setSession, getSession } from "@renderer/lib/sessions";
-import { addOpenSession, closeOpenSession, setActiveView, useOpenSessions } from "@renderer/lib/open-sessions-store";
+import { getSession } from "@renderer/lib/sessions";
+import { setActiveView, useOpenSessions } from "@renderer/lib/open-sessions-store";
+import { closeTabs } from "@renderer/lib/session-actions";
 import { NEW_CONNECTION_EVENT, NEW_FOLDER_EVENT, OPEN_PALETTE_EVENT } from "@renderer/lib/menu-events";
 import { toggleTheme } from "@renderer/lib/theme-actions";
 import { openLocalShell } from "@renderer/lib/local-shell";
 import { openTool, parseToolTab, TOOL_IDS, TOOL_INFO } from "@renderer/tools/tool-tabs";
 import { TOOL_ICONS } from "@renderer/tools/tool-view";
-import { Badge, Dialog, Input, Text, toast } from "@renderer/lib/ui";
-import type { ActivityLogEntry, ActivityLogEventType, ConnectionProfileDTO, Protocol } from "@shared/ipc-contract";
+import { Badge, Dialog, ProtocolBadge, ProtocolIcon, Text } from "@renderer/lib/ui";
+import type { ActivityLogEntry, ActivityLogEventType } from "@shared/ipc-contract";
+import { protocolLabel } from "@shared/protocols";
+import { useConnect } from "@renderer/connection-manager/use-connect";
 
-type BadgeColor = "blue" | "green" | "purple" | "orange" | "secondary" | "primary" | "red" | "yellow" | "magenta";
-
-function getProtocolColor(protocol: Protocol): BadgeColor {
-  switch (protocol) {
-    case "sftp": return "blue";
-    case "ftp": return "green";
-    case "ftps": return "purple";
-    case "ssh": return "orange";
-    case "rdp": return "magenta";
-    case "vnc": return "red";
-    case "mosh": return "yellow";
-    case "telnet": return "secondary";
-    case "serial": return "primary";
-    default: return "secondary";
-  }
-}
-
-const PROTOCOL_LABELS: Record<string, string> = {
-  sftp: "SFTP",
-  ftp: "FTP",
-  ftps: "FTPS",
-  ssh: "SSH",
-  rdp: "RDP",
-  vnc: "VNC",
-  mosh: "Mosh",
-  telnet: "Telnet",
-  serial: "Serial",
-};
-
-function protocolLabel(protocol: Protocol): string {
-  return PROTOCOL_LABELS[protocol] ?? protocol.toUpperCase();
+function ToolIcon({ id }: { id: keyof typeof TOOL_ICONS }) {
+  const Icon = TOOL_ICONS[id];
+  return <Icon className="size-3.5 shrink-0" />;
 }
 
 const itemClassName =
@@ -98,13 +74,17 @@ function ActivityLogDialog({ open, onOpenChange }: { open: boolean; onOpenChange
   const entries = activityQuery.data?.entries ?? [];
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange} title="Activity Log" size="medium">
+    <Dialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title="Activity Log"
+      description="Connections, transfers and syncs, newest first."
+      size="medium"
+    >
       <div className="flex flex-col divide-y divide-separator">
         {entries.length === 0 && (
           <div className="px-4 py-8 text-center">
-            <Text color="tertiary">
-              {activityQuery.isLoading ? "Loading…" : "No activity recorded yet."}
-            </Text>
+            <Text color="tertiary">{activityQuery.isLoading ? "Loading…" : "No activity recorded yet."}</Text>
           </div>
         )}
         {entries.map((entry: ActivityLogEntry) => {
@@ -114,9 +94,13 @@ function ActivityLogDialog({ open, onOpenChange }: { open: boolean; onOpenChange
               <Icon
                 className={`size-3.5 shrink-0 mt-0.5 ${entry.type === "transfer-error" ? "text-destructive" : "text-tertiary"}`}
               />
-              <div className="min-w-0 flex-1">
+              <div className="min-w-0 flex-1 select-text">
                 <Text>{entry.message}</Text>
-                {entry.detail && <Text color="tertiary" variant="small">{entry.detail}</Text>}
+                {entry.detail && (
+                  <Text color="tertiary" variant="small">
+                    {entry.detail}
+                  </Text>
+                )}
               </div>
               <Text color="tertiary" variant="small" className="shrink-0 whitespace-nowrap">
                 {new Date(entry.timestamp).toLocaleString()}
@@ -131,9 +115,9 @@ function ActivityLogDialog({ open, onOpenChange }: { open: boolean; onOpenChange
 
 export function CommandPalette() {
   const [open, setOpen] = React.useState(false);
-  const [connectingId, setConnectingId] = React.useState<string | null>(null);
-  const [passwordPrompt, setPasswordPrompt] = React.useState<{ profile: ConnectionProfileDTO; password: string } | null>(null);
+  const { connect, isConnecting } = useConnect();
   const [showActivityLog, setShowActivityLog] = React.useState(false);
+  useNativeOverlay(open); // hides the native Remote Desktop view, which would otherwise cover the palette
 
   const { order, active } = useOpenSessions();
 
@@ -164,37 +148,12 @@ export function CommandPalette() {
 
   const profiles = connectionsQuery.data?.profiles ?? [];
 
-  async function connect(profile: ConnectionProfileDTO, secret?: string) {
-    // VNC asks in its own viewer, and only if the server wants a login, so it doesn't need one up front.
-    if (!secret && !profile.hasSecret && profile.authType === "password" && profile.protocol !== "vnc") {
-      setOpen(false);
-      setPasswordPrompt({ profile, password: "" });
-      return;
-    }
-    setConnectingId(profile.id);
-    try {
-      const sessionInfo = await ipc.session.connect({ profileId: profile.id, secret: secret ?? undefined });
-      setSession(sessionInfo);
-      addOpenSession(sessionInfo.sessionId);
-      setOpen(false);
-      setPasswordPrompt(null);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Connection failed");
-    } finally {
-      setConnectingId(null);
-    }
-  }
-
   async function disconnectActiveSession() {
     if (active === "connections" || parseToolTab(active)) return;
-    const sessionId = active;
-    try {
-      await ipc.session.disconnect({ sessionId });
-    } catch {
-      // best-effort
-    }
-    closeOpenSession(sessionId);
+    // Close the palette first so the "Close this session?" confirmation isn't stacked under it.
     setOpen(false);
+    // Same path as closing the tab: asks first (Settings › Sessions), then disconnects and cleans up.
+    await closeTabs([active]);
   }
 
   return (
@@ -231,10 +190,18 @@ export function CommandPalette() {
                       setOpen(false);
                     }}
                   >
-                    <ServerIcon className="size-3.5 shrink-0" />
+                    {toolId ? (
+                      <ToolIcon id={toolId} />
+                    ) : session ? (
+                      <ProtocolIcon protocol={session.protocol} />
+                    ) : (
+                      <ServerIcon className="size-3.5 shrink-0" />
+                    )}
                     <span className="flex-1 min-w-0 truncate">{label}</span>
                     {active === sessionId && (
-                      <Badge color="secondary" size="small">Current</Badge>
+                      <Badge color="secondary" size="small">
+                        Current
+                      </Badge>
                     )}
                   </CommandItem>
                 );
@@ -246,21 +213,23 @@ export function CommandPalette() {
             {profiles.map((profile) => (
               <CommandItem
                 key={profile.id}
-                value={`${profile.name} ${profile.host} ${protocolLabel(profile.protocol)}`}
+                value={`${profile.name} ${profile.host} ${protocolLabel(profile.protocol)} ${profile.id}`}
                 className={itemClassName}
-                disabled={connectingId === profile.id}
-                onSelect={() => void connect(profile)}
+                disabled={isConnecting(profile.id)}
+                onSelect={() => {
+                  // Close first: a password prompt, if one is needed, opens in the main window's Connections view.
+                  setOpen(false);
+                  void connect(profile);
+                }}
               >
-                <ServerIcon className="size-3.5 shrink-0" />
+                <ProtocolIcon protocol={profile.protocol} />
                 <span className="min-w-0 truncate">{profile.name}</span>
                 <span className="min-w-0 truncate text-xs text-tertiary">{profile.host}</span>
                 <span className="flex-1" />
-                {connectingId === profile.id ? (
-                  <Loader2Icon className="size-3.5 shrink-0 animate-spin" />
+                {isConnecting(profile.id) ? (
+                  <Loader2Icon className="size-3.5 shrink-0 animate-spin" aria-label="Connecting" />
                 ) : (
-                  <Badge color={getProtocolColor(profile.protocol)} size="small" className="shrink-0">
-                    {protocolLabel(profile.protocol)}
-                  </Badge>
+                  <ProtocolBadge protocol={profile.protocol} size="small" hideIcon />
                 )}
               </CommandItem>
             ))}
@@ -339,7 +308,7 @@ export function CommandPalette() {
               Open Settings
             </CommandItem>
             <CommandItem
-              value="Toggle Theme"
+              value="Change Appearance Toggle Theme Dark Light System"
               className={itemClassName}
               onSelect={() => {
                 void toggleTheme();
@@ -347,7 +316,8 @@ export function CommandPalette() {
               }}
             >
               <SunMoonIcon className="size-3.5 shrink-0" />
-              Toggle Theme
+              <span className="flex-1">Change Appearance</span>
+              <span className="text-xs text-tertiary">System → Light → Dark</span>
             </CommandItem>
             <CommandItem
               value="View Activity Log"
@@ -373,33 +343,6 @@ export function CommandPalette() {
           </CommandGroup>
         </CommandList>
       </CommandDialog>
-
-      {passwordPrompt && (
-        <Dialog
-          open={!!passwordPrompt}
-          onOpenChange={(o) => { if (!o) setPasswordPrompt(null); }}
-          title={`Password for ${passwordPrompt.profile.name}`}
-          size="small"
-          confirmLabel={connectingId ? "Connecting..." : "Connect"}
-          confirmDisabled={!!connectingId}
-          onConfirm={() => void connect(passwordPrompt.profile, passwordPrompt.password)}
-        >
-          <div className="px-4 py-3">
-            <Input
-              autoFocus
-              type="password"
-              placeholder="Password"
-              value={passwordPrompt.password}
-              onChange={(e) =>
-                setPasswordPrompt((prev) => (prev ? { ...prev, password: e.target.value } : null))
-              }
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void connect(passwordPrompt.profile, passwordPrompt.password);
-              }}
-            />
-          </div>
-        </Dialog>
-      )}
 
       <ActivityLogDialog open={showActivityLog} onOpenChange={setShowActivityLog} />
     </>

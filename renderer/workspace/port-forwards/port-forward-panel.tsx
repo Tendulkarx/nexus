@@ -1,201 +1,316 @@
 /**
- * Port-forward management for an open SSH session: a form to start a new
- * local/remote rule, and a list of active rules with basic stats and a stop
- * button. Dynamic (-D / SOCKS) forwarding isn't implemented on the backend
- * yet, so it isn't offered here.
+ * SSH tunnels: the forwards running on an open session, and the tunnels
+ * saved on its connection (which start automatically when it connects, if
+ * set to). Local (-L), remote (-R) and SOCKS (-D) forwards.
+ *
+ * With a sessionId it shows both; with only a profileId (no session open) it
+ * manages that connection's saved tunnels.
  */
 import * as React from "react";
+import { useQuery } from "@tanstack/react-query";
+import { PencilIcon, PlayIcon, PlusIcon, SquareIcon, Trash2Icon } from "lucide-react";
+import { AlertDialog, Badge, Button, ErrorState, Switch, Text, Tooltip, toast } from "@renderer/lib/ui";
+import { ipc } from "@renderer/lib/ipc";
+import { getSession } from "@renderer/lib/sessions";
+import { usePortForwards, useSavedForwards } from "@renderer/lib/use-port-forwards";
+import { errorMessage } from "@shared/error-message";
+import type { PortForwardRule, SavedForwardRule } from "@shared/ipc-contract";
 import {
-  Button,
-  Input,
-  Select,
-  SelectTrigger,
-  SelectValue,
-  SelectContent,
-  SelectItem,
-  Field,
-  FieldSet,
-  ScrollArea,
-  Text,
-  Badge,
-  Status,
-  toast,
-} from "@renderer/lib/ui";
-import { PlusIcon, SquareIcon, ArrowRightIcon } from "lucide-react";
-import { usePortForwards } from "@renderer/lib/use-port-forwards";
-import type { PortForwardRule, PortForwardType } from "@shared/ipc-contract";
+  FORWARD_TYPE_LABEL,
+  describeForward,
+  draftFromSaved,
+  isSameForward,
+  toSavedRule,
+  toStartRequest,
+  type ForwardDraft,
+} from "./forward-rules";
+import { ForwardEditorDialog, type ForwardEditorResult } from "./forward-editor-dialog";
 
 interface PortForwardPanelProps {
-  sessionId: string;
+  /** An open SSH session: show its live forwards and allow starting new ones. */
+  sessionId?: string;
+  /** The connection whose saved tunnels to show; defaults to the session's profile. */
+  profileId?: string | null;
 }
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes < 1024 ** 3) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
 }
 
-const TYPE_LABEL: Record<PortForwardType, string> = {
-  local: "Local (-L)",
-  remote: "Remote (-R)",
-  dynamic: "Dynamic (-D)",
-};
+const TYPE_COLOR = { local: "blue", remote: "purple", dynamic: "teal" } as const;
 
-function ForwardRow({ rule, onStop }: { rule: PortForwardRule; onStop: (id: string) => void }) {
+function SectionHeading({ children }: { children: React.ReactNode }) {
   return (
-    <div className="flex items-center gap-3 px-3 py-2.5 border-b border-separator last:border-b-0">
-      <Badge color={rule.type === "local" ? "blue" : "purple"} size="small">
-        {TYPE_LABEL[rule.type]}
-      </Badge>
-      <div className="flex items-center gap-1.5 min-w-0 flex-1">
-        <Text variant="small" className="tabular-nums truncate">
-          {rule.srcHost}:{rule.srcPort}
+    <h3 className="px-3 pt-3 pb-1 text-[11px] font-semibold uppercase tracking-wide text-tertiary">{children}</h3>
+  );
+}
+
+function LiveRow({ rule, onStop }: { rule: PortForwardRule; onStop: () => void }) {
+  return (
+    <div className="flex items-start gap-2 px-3 py-2 border-b border-separator last:border-b-0">
+      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <div className="flex items-center gap-1.5">
+          <Badge color={TYPE_COLOR[rule.type]} size="small">
+            {FORWARD_TYPE_LABEL[rule.type]}
+          </Badge>
+          {rule.state === "error" ? (
+            <Badge color="red" size="small">
+              Error
+            </Badge>
+          ) : rule.state === "starting" ? (
+            <Badge color="secondary" size="small">
+              Starting
+            </Badge>
+          ) : (
+            <Badge color="green" size="small">
+              Listening
+            </Badge>
+          )}
+        </div>
+        <Text variant="small" className="tabular-nums truncate select-text">
+          {describeForward(rule)}
         </Text>
-        <ArrowRightIcon className="size-3 text-tertiary shrink-0" />
-        <Text variant="small" className="tabular-nums truncate">
-          {rule.dstHost}:{rule.dstPort}
-        </Text>
+        {rule.state === "error" && rule.error ? (
+          <Text variant="small" className="text-destructive select-text break-words">
+            {errorMessage(rule.error)}
+          </Text>
+        ) : (
+          <Text variant="small" color="tertiary" className="tabular-nums">
+            {rule.connectionCount} conn · {formatBytes(rule.bytesIn)} in / {formatBytes(rule.bytesOut)} out
+          </Text>
+        )}
       </div>
-      <Text variant="small" color="tertiary" className="tabular-nums shrink-0">
-        {rule.connectionCount} conn · {formatBytes(rule.bytesIn)} in / {formatBytes(rule.bytesOut)} out
-      </Text>
-      {rule.state === "error" ? (
-        <Badge color="red" size="small">Error</Badge>
-      ) : (
-        <Badge color="green" size="small">Listening</Badge>
-      )}
-      <Button variant="transparent" size="small" iconOnly onClick={() => onStop(rule.id)} aria-label="Stop forward">
-        <SquareIcon className="size-3.5 text-secondary" />
-      </Button>
+      <Tooltip content="Stop">
+        <Button variant="transparent" size="small" iconOnly onClick={onStop} aria-label={`Stop ${describeForward(rule)}`}>
+          <SquareIcon className="size-3.5 text-secondary" />
+        </Button>
+      </Tooltip>
     </div>
   );
 }
 
-export function PortForwardPanel({ sessionId }: PortForwardPanelProps) {
-  const { rules, startForward, stopForward } = usePortForwards(sessionId);
+function SavedRow({
+  rule,
+  running,
+  canStart,
+  onStart,
+  onToggleAutoStart,
+  onEdit,
+  onDelete,
+}: {
+  rule: SavedForwardRule;
+  running: boolean;
+  canStart: boolean;
+  onStart: () => void;
+  onToggleAutoStart: (on: boolean) => void;
+  onEdit: () => void;
+  onDelete: () => void;
+}) {
+  const description = describeForward(rule);
+  return (
+    <div className="flex items-start gap-2 px-3 py-2 border-b border-separator last:border-b-0">
+      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <Badge color={TYPE_COLOR[rule.type]} size="small">
+            {FORWARD_TYPE_LABEL[rule.type]}
+          </Badge>
+          {rule.label && <Text variant="small-strong" truncate>{rule.label}</Text>}
+          {running && (
+            <Badge color="green" size="small">
+              Running
+            </Badge>
+          )}
+        </div>
+        <Text variant="small" color="secondary" className="tabular-nums truncate select-text">
+          {description}
+        </Text>
+        <label className="flex items-center gap-1.5 pt-0.5 text-xs text-secondary cursor-pointer">
+          <Switch size="small" checked={rule.autoStart} onCheckedChange={onToggleAutoStart} />
+          Start on connect
+        </label>
+      </div>
+      <div className="flex items-center">
+        {canStart && !running && (
+          <Tooltip content="Start now">
+            <Button variant="transparent" size="small" iconOnly onClick={onStart} aria-label={`Start ${description} now`}>
+              <PlayIcon className="size-3.5 text-secondary" />
+            </Button>
+          </Tooltip>
+        )}
+        <Tooltip content="Edit">
+          <Button variant="transparent" size="small" iconOnly onClick={onEdit} aria-label={`Edit ${description}`}>
+            <PencilIcon className="size-3.5 text-secondary" />
+          </Button>
+        </Tooltip>
+        <Tooltip content="Delete">
+          <Button variant="transparent" size="small" iconOnly onClick={onDelete} aria-label={`Delete ${description}`}>
+            <Trash2Icon className="size-3.5 text-secondary" />
+          </Button>
+        </Tooltip>
+      </div>
+    </div>
+  );
+}
 
-  const [type, setType] = React.useState<PortForwardType>("local");
-  const [srcHost, setSrcHost] = React.useState("127.0.0.1");
-  const [srcPort, setSrcPort] = React.useState("");
-  const [dstHost, setDstHost] = React.useState("");
-  const [dstPort, setDstPort] = React.useState("");
-  const [starting, setStarting] = React.useState(false);
+/** Live forwards for a session; renders nothing extra without one. */
+function useLiveForwards(sessionId: string | undefined) {
+  // usePortForwards needs a session id; "" lists nothing and matches no updates.
+  return usePortForwards(sessionId ?? "");
+}
 
-  const isValid =
-    srcPort.trim().length > 0 && dstHost.trim().length > 0 && dstPort.trim().length > 0;
+export function PortForwardPanel({ sessionId, profileId: profileIdProp }: PortForwardPanelProps) {
+  const profileId = profileIdProp ?? (sessionId ? getSession(sessionId)?.profileId : null) ?? null;
+  const live = useLiveForwards(sessionId);
+  const { query: savedQuery, saved, saveRule, deleteRule } = useSavedForwards(profileId);
+  const connectionsQuery = useQuery({
+    queryKey: ["connections"],
+    queryFn: () => ipc.connections.list(),
+    enabled: Boolean(profileId),
+  });
+  const profileName = profileId
+    ? (connectionsQuery.data?.profiles.find((p) => p.id === profileId)?.name ?? "this connection")
+    : null;
 
-  async function handleStart() {
-    setStarting(true);
+  const [editor, setEditor] = React.useState<{ rule?: SavedForwardRule } | null>(null);
+  const [busy, setBusy] = React.useState(false);
+  const [deleteTarget, setDeleteTarget] = React.useState<SavedForwardRule | null>(null);
+  const canStart = Boolean(sessionId);
+  const rules = sessionId ? live.rules : [];
+
+  async function start(draft: ForwardDraft) {
+    if (!sessionId) return;
+    await live.startForward(toStartRequest(sessionId, draft));
+  }
+
+  async function handleSubmit({ draft, start: startNow, save }: ForwardEditorResult) {
+    setBusy(true);
     try {
-      await startForward({
-        type,
-        srcHost: srcHost.trim() || "127.0.0.1",
-        srcPort: parseInt(srcPort, 10),
-        dstHost: dstHost.trim(),
-        dstPort: parseInt(dstPort, 10),
-      });
-      setSrcPort("");
-      setDstHost("");
-      setDstPort("");
+      if (save && profileId) await saveRule(toSavedRule(profileId, draft, editor?.rule?.id ?? ""));
+      if (startNow) await start(draft);
+      setEditor(null);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to start port forward");
+      toast.error(startNow ? "Couldn't start the tunnel" : "Couldn't save the tunnel", {
+        description: errorMessage(err),
+      });
     } finally {
-      setStarting(false);
+      setBusy(false);
     }
   }
 
-  async function handleStop(id: string) {
+  async function startSaved(rule: SavedForwardRule) {
     try {
-      await stopForward(id);
+      await start(draftFromSaved(rule));
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to stop port forward");
+      toast.error("Couldn't start the tunnel", { description: errorMessage(err) });
+    }
+  }
+
+  async function stop(id: string) {
+    try {
+      await live.stopForward(id);
+    } catch (err) {
+      toast.error("Couldn't stop the tunnel", { description: errorMessage(err) });
+    }
+  }
+
+  async function toggleAutoStart(rule: SavedForwardRule, autoStart: boolean) {
+    try {
+      await saveRule({ ...rule, autoStart });
+    } catch (err) {
+      toast.error("Couldn't save the tunnel", { description: errorMessage(err) });
     }
   }
 
   return (
-    <div className="h-full flex flex-col">
-      <div className="px-4 py-3 border-b border-separator shrink-0">
-        <FieldSet title="New Forward" className="border-b-0 pb-0 mb-0">
-          <Field label="Type" orientation="horizontal">
-            <Select value={type} onValueChange={(v) => setType(v as PortForwardType)}>
-              <SelectTrigger>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="local">Local (-L)</SelectItem>
-                <SelectItem value="remote">Remote (-R)</SelectItem>
-                <SelectItem value="dynamic" disabled>
-                  Dynamic / SOCKS (-D) — coming soon
-                </SelectItem>
-              </SelectContent>
-            </Select>
-          </Field>
-          <Field
-            label={type === "remote" ? "Bind on server" : "Listen on"}
-            orientation="horizontal"
-          >
-            <div className="flex items-center gap-1.5">
-              <Input
-                placeholder="127.0.0.1"
-                value={srcHost}
-                onChange={(e) => setSrcHost(e.target.value)}
-                className="flex-1 min-w-0"
-              />
-              <Input
-                type="number"
-                placeholder="8080"
-                value={srcPort}
-                onChange={(e) => setSrcPort(e.target.value)}
-                className="w-24 shrink-0"
-              />
-            </div>
-          </Field>
-          <Field label="Forward to" orientation="horizontal">
-            <div className="flex items-center gap-1.5">
-              <Input
-                placeholder="destination.internal"
-                value={dstHost}
-                onChange={(e) => setDstHost(e.target.value)}
-                className="flex-1 min-w-0"
-              />
-              <Input
-                type="number"
-                placeholder="80"
-                value={dstPort}
-                onChange={(e) => setDstPort(e.target.value)}
-                className="w-24 shrink-0"
-              />
-            </div>
-          </Field>
-          <div className="flex justify-end pt-1">
-            <Button
-              variant="accent"
-              size="small"
-              onClick={() => void handleStart()}
-              disabled={!isValid || starting}
-            >
-              <PlusIcon className="size-3.5 mr-1" />
-              {starting ? "Starting..." : "Start Forward"}
-            </Button>
-          </div>
-        </FieldSet>
+    <div className="h-full flex flex-col min-h-0">
+      <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-separator shrink-0">
+        <Text variant="small" color="secondary" truncate>
+          {sessionId ? "Forwards through this session" : profileName ? `Saved on ${profileName}` : "Tunnels"}
+        </Text>
+        <Button variant="filled" size="small" onClick={() => setEditor({})} disabled={!sessionId && !profileId}>
+          <PlusIcon className="size-3.5" />
+          New Tunnel
+        </Button>
       </div>
 
-      <ScrollArea className="flex-1 min-h-0" scrollbars="vertical">
-        {rules.length === 0 ? (
-          <div className="flex items-center justify-center h-16">
-            <Text variant="small" color="tertiary">No active port forwards</Text>
-          </div>
-        ) : (
-          rules.map((rule) => <ForwardRow key={rule.id} rule={rule} onStop={(id) => void handleStop(id)} />)
+      <div className="flex-1 min-h-0 overflow-y-auto">
+        {sessionId && (
+          <section aria-label="Running tunnels">
+            <SectionHeading>Running</SectionHeading>
+            {rules.length === 0 ? (
+              <p className="px-3 py-2 text-xs text-tertiary">No tunnels running.</p>
+            ) : (
+              rules.map((rule) => <LiveRow key={rule.id} rule={rule} onStop={() => void stop(rule.id)} />)
+            )}
+          </section>
         )}
-      </ScrollArea>
 
-      <div className="px-4 py-2 border-t border-separator shrink-0">
-        <Status variant="info">
-          Dynamic (SOCKS) forwarding is not implemented yet — only local and remote forwards are available.
-        </Status>
+        {profileId && (
+          <section aria-label="Saved tunnels">
+            <SectionHeading>Saved on {profileName}</SectionHeading>
+            {savedQuery.isPending ? (
+              <p className="px-3 py-2 text-xs text-tertiary">Loading…</p>
+            ) : savedQuery.isError ? (
+              <ErrorState
+                placement="top"
+                className="p-4"
+                title="Couldn't load saved tunnels"
+                detail={errorMessage(savedQuery.error)}
+                onRetry={() => void savedQuery.refetch()}
+              />
+            ) : saved.length === 0 ? (
+              <p className="px-3 py-2 text-xs text-tertiary">
+                None yet. Save a tunnel here to have it start whenever {profileName} connects.
+              </p>
+            ) : (
+              saved.map((rule) => (
+                <SavedRow
+                  key={rule.id}
+                  rule={rule}
+                  canStart={canStart}
+                  running={rules.some((r) => r.state !== "error" && isSameForward(r, rule))}
+                  onStart={() => void startSaved(rule)}
+                  onToggleAutoStart={(on) => void toggleAutoStart(rule, on)}
+                  onEdit={() => setEditor({ rule })}
+                  onDelete={() => setDeleteTarget(rule)}
+                />
+              ))
+            )}
+          </section>
+        )}
       </div>
+
+      <ForwardEditorDialog
+        open={editor !== null}
+        onOpenChange={(open) => !open && setEditor(null)}
+        initial={editor?.rule ? draftFromSaved(editor.rule) : undefined}
+        editing={Boolean(editor?.rule)}
+        canStart={canStart}
+        profileName={profileName}
+        busy={busy}
+        onSubmit={(result) => void handleSubmit(result)}
+      />
+
+      {deleteTarget && (
+        <AlertDialog
+          open
+          onOpenChange={(open) => !open && setDeleteTarget(null)}
+          title="Delete this saved tunnel?"
+          description={`${deleteTarget.label ? `${deleteTarget.label}: ` : ""}${describeForward(deleteTarget)}`}
+          confirmLabel="Delete"
+          confirmVariant="destructive"
+          onConfirm={() => {
+            const id = deleteTarget.id;
+            setDeleteTarget(null);
+            deleteRule(id).catch((err) =>
+              toast.error("Couldn't delete the tunnel", { description: errorMessage(err) }),
+            );
+          }}
+        />
+      )}
     </div>
   );
 }

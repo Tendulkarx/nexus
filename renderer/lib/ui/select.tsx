@@ -3,6 +3,7 @@ import { Select as Rx } from "radix-ui";
 import { CheckIcon, ChevronDownIcon } from "lucide-react";
 import { cn } from "../cn";
 import { useFieldControlId } from "./field-context";
+import { focusRing } from "./primitives";
 
 export const Select = Rx.Root;
 
@@ -17,8 +18,10 @@ export const SelectTrigger = React.forwardRef<HTMLButtonElement, SelectTriggerPr
       ref={ref}
       id={useFieldControlId(id)}
       className={cn(
-        "inline-flex items-center justify-between gap-1.5 rounded-medium border border-field bg-transparent outline-none",
-        "focus:border-accent focus:ring-1 focus:ring-accent/40",
+        "inline-flex items-center justify-between gap-1.5 rounded-medium border border-field bg-transparent text-left",
+        focusRing,
+        "focus-visible:border-accent data-[placeholder]:text-tertiary disabled:opacity-50",
+        "aria-[invalid=true]:border-support-red",
         variant === "filled" && "bg-control border-field/70",
         size === "small" ? "h-7 px-2 text-xs" : "h-8 px-2.5 text-sm",
         className,
@@ -57,8 +60,10 @@ export const SelectItem = React.forwardRef<HTMLDivElement, React.ComponentPropsW
     <Rx.Item
       ref={ref}
       className={cn(
-        "relative flex cursor-default select-none items-center rounded-medium py-1.5 pl-6 pr-2 text-sm outline-none",
-        "data-[highlighted]:bg-control-subtle",
+        "relative flex cursor-default select-none items-center rounded-[5px] py-1 pl-6 pr-2 text-sm outline-none",
+        // Mac menus highlight the item under the pointer or keyboard in the accent colour.
+        "data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground",
+        "data-[disabled]:opacity-50 data-[disabled]:pointer-events-none",
         className,
       )}
       {...props}

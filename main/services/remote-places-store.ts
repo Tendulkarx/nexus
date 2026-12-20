@@ -26,7 +26,8 @@ function emptyPlaces(): ProfilePlaces {
 }
 
 export class RemotePlacesStore {
-  private store = new DataStore<RemotePlacesFile>("remote-places.json", DEFAULT_FILE);
+  // recordVisit() runs on every folder change: batch the writes and skip pretty-printing (flushed on quit, see data-store.ts).
+  private store = new DataStore<RemotePlacesFile>("remote-places.json", DEFAULT_FILE, { batchMs: 250, pretty: false });
 
   async listBookmarks(profileId: string): Promise<RemotePlace[]> {
     const data = await this.store.load();
@@ -39,6 +40,7 @@ export class RemotePlacesStore {
     if (!places.bookmarks.some((b) => b.path === path)) {
       places.bookmarks.push({ path, label: label ?? null, addedAt: Date.now() });
       await this.store.save(data);
+      await this.store.flush(); // a deliberate bookmark is written now, not batched like recents
     }
     return places.bookmarks;
   }
@@ -49,6 +51,7 @@ export class RemotePlacesStore {
     if (!places) return [];
     places.bookmarks = places.bookmarks.filter((b) => b.path !== path);
     await this.store.save(data);
+    await this.store.flush();
     return places.bookmarks;
   }
 

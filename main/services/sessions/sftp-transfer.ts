@@ -1,0 +1,343 @@
+/**
+ * Cancellable, atomic SFTP uploads and downloads (used by SshSession).
+ *
+ * Cancellation: ssh2's fastGet/fastPut have no abort, and throwing from their
+ * `step` callback is unsafe (an uncaught exception for downloads; for uploads
+ * ssh2's packet parser catches it and drops the whole SSH connection). So each
+ * transfer runs on its own SFTP channel — a connection can carry several — and
+ * cancelling simply ends that channel: ssh2 fails the channel's pending
+ * requests, fastXfer closes its local file and calls back, and we reject with
+ * TransferCanceledError. If the server refuses an extra channel (MaxSessions),
+ * the transfer falls back to streams on the session's shared channel, aborted
+ * through stream.pipeline's AbortSignal.
+ *
+ * Atomicity: a download is written to "<dest>.nexus-part" and renamed into
+ * place only once complete. An upload goes to ".<name>.<random>.nexus-part" next to the
+ * target and is renamed over it (posix-rename@openssh.com when offered; else a
+ * backup-and-swap that restores the original on failure), after copying the
+ * original file's permission bits onto it. A symlinked target is resolved
+ * first so the link itself survives.
+ */
+import { randomBytes } from "crypto";
+import * as fs from "fs";
+import * as fsp from "fs/promises";
+import * as posix from "path/posix";
+import { Transform } from "stream";
+import { pipeline } from "stream/promises";
+
+import { logger } from "../../logger.js";
+
+import { TransferCanceledError, type ProgressCallback } from "./base-session.js";
+
+import type { SFTPWrapper, Stats } from "ssh2";
+
+export const PART_SUFFIX = ".nexus-part";
+/** After ending a cancelled transfer's channel, how long to wait for ssh2 to call back before giving up on it. */
+export const CANCEL_SETTLE_MS = 3_000;
+const FALLBACK_CHUNK = 32 * 1024;
+const SFTP_NO_SUCH_FILE = 2;
+const SFTP_PERMISSION_DENIED = 3;
+
+export type SftpChannel = Pick<
+  SFTPWrapper,
+  | "fastGet"
+  | "fastPut"
+  | "lstat"
+  | "stat"
+  | "realpath"
+  | "chmod"
+  | "rename"
+  | "unlink"
+  | "ext_openssh_rename"
+  | "end"
+  | "createReadStream"
+  | "createWriteStream"
+>;
+
+export interface TransferChannels {
+  /** A fresh SFTP channel for one transfer, or null if the server won't open another one. */
+  openDedicated(): Promise<SftpChannel | null>;
+  /** The session's long-lived channel: fallback transport, and cleanup after a cancel. */
+  shared(): SftpChannel;
+}
+
+function call<R = void>(run: (cb: (err?: Error | null, result?: R) => void) => void): Promise<R> {
+  return new Promise<R>((resolve, reject) => {
+    run((err, result) => (err ? reject(err) : resolve(result as R)));
+  });
+}
+
+const lstat = (ch: SftpChannel, p: string) => call<Stats>((cb) => ch.lstat(p, cb));
+const stat = (ch: SftpChannel, p: string) => call<Stats>((cb) => ch.stat(p, cb));
+const realpath = (ch: SftpChannel, p: string) => call<string>((cb) => ch.realpath(p, cb));
+const rename = (ch: SftpChannel, from: string, to: string) => call((cb) => ch.rename(from, to, cb));
+const unlink = (ch: SftpChannel, p: string) => call((cb) => ch.unlink(p, cb));
+const chmod = (ch: SftpChannel, p: string, mode: number) => call((cb) => ch.chmod(p, mode, cb));
+
+function isNoSuchFile(err: unknown): boolean {
+  return (err as { code?: unknown })?.code === SFTP_NO_SUCH_FILE;
+}
+
+function isPermissionDenied(err: unknown): boolean {
+  return (err as { code?: unknown })?.code === SFTP_PERMISSION_DENIED;
+}
+
+function endQuietly(channel: SftpChannel | null): void {
+  try {
+    channel?.end();
+  } catch {
+    // Already closed.
+  }
+}
+
+/** fastGet/fastPut on a dedicated channel; abort ends the channel. Always settles; never throws into ssh2's callbacks. */
+function fastTransfer(
+  kind: "get" | "put",
+  channel: SftpChannel,
+  src: string,
+  dst: string,
+  onProgress: ProgressCallback,
+  signal: AbortSignal,
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let giveUp: NodeJS.Timeout | null = null;
+    const finish = (err?: unknown) => {
+      if (settled) return;
+      settled = true;
+      if (giveUp) clearTimeout(giveUp);
+      signal.removeEventListener("abort", onAbort);
+      if (signal.aborted) reject(new TransferCanceledError());
+      else if (err) reject(err);
+      else resolve();
+    };
+    const onAbort = () => {
+      // Once the server confirms the close, ssh2 fails the channel's pending requests and fastXfer
+      // calls back. But fastXfer's own cleanup sometimes sends a CLOSE for the remote handle after
+      // the channel has gone, which never gets an answer, so its callback never comes. The channel
+      // reporting closed is enough: local file handles are closed by then or right after. Give the
+      // normal callback a moment first, and keep the timeout for a server that never answers at all.
+      const onClosed = () => setTimeout(() => finish(), 50);
+      // Real channels are EventEmitters; the SftpChannel type (and test fakes) needn't be.
+      const events = channel as Partial<Pick<NodeJS.EventEmitter, "once">>;
+      events.once?.call(channel, "close", onClosed);
+      events.once?.call(channel, "end", onClosed);
+      endQuietly(channel);
+      giveUp = setTimeout(() => finish(), CANCEL_SETTLE_MS);
+    };
+    if (signal.aborted) return finish();
+    signal.addEventListener("abort", onAbort, { once: true });
+    const options = {
+      step: (transferred: number, _chunk: number, total: number) => {
+        if (!signal.aborted) onProgress(transferred, total);
+      },
+    };
+    const done = (err?: Error | null) => finish(err ?? undefined);
+    try {
+      if (kind === "get") channel.fastGet(src, dst, options, done);
+      else channel.fastPut(src, dst, options, done);
+    } catch (err) {
+      finish(err);
+    }
+  });
+}
+
+/** Stream copy on the shared channel (no spare channel available); abort goes through pipeline's signal. */
+async function streamTransfer(
+  kind: "get" | "put",
+  channel: SftpChannel,
+  src: string,
+  dst: string,
+  onProgress: ProgressCallback,
+  signal: AbortSignal,
+): Promise<void> {
+  if (signal.aborted) throw new TransferCanceledError();
+  const total = kind === "get" ? (await stat(channel, src)).size : (await fsp.stat(src)).size;
+  let transferred = 0;
+  const counter = new Transform({
+    transform(chunk: Buffer, _enc, cb) {
+      transferred += chunk.length;
+      onProgress(transferred, total);
+      cb(null, chunk);
+    },
+  });
+  const source =
+    kind === "get"
+      ? channel.createReadStream(src, { highWaterMark: FALLBACK_CHUNK })
+      : fs.createReadStream(src, { highWaterMark: FALLBACK_CHUNK });
+  const sink = kind === "get" ? fs.createWriteStream(dst) : channel.createWriteStream(dst);
+  try {
+    await pipeline(source, counter, sink, { signal });
+  } catch (err) {
+    if (signal.aborted) throw new TransferCanceledError();
+    throw err;
+  }
+}
+
+async function withChannel<R>(
+  channels: TransferChannels,
+  run: (channel: SftpChannel, dedicated: boolean) => Promise<R>,
+): Promise<R> {
+  const dedicated = await channels.openDedicated();
+  try {
+    return await run(dedicated ?? channels.shared(), dedicated !== null);
+  } finally {
+    endQuietly(dedicated);
+  }
+}
+
+function copy(
+  kind: "get" | "put",
+  channel: SftpChannel,
+  dedicated: boolean,
+  src: string,
+  dst: string,
+  onProgress: ProgressCallback,
+  signal: AbortSignal,
+): Promise<void> {
+  return dedicated
+    ? fastTransfer(kind, channel, src, dst, onProgress, signal)
+    : streamTransfer(kind, channel, src, dst, onProgress, signal);
+}
+
+export async function sftpDownload(
+  channels: TransferChannels,
+  remotePath: string,
+  localPath: string,
+  onProgress: ProgressCallback,
+  signal: AbortSignal,
+): Promise<void> {
+  if (signal.aborted) throw new TransferCanceledError();
+  const part = localPath + PART_SUFFIX;
+  try {
+    await withChannel(channels, (channel, dedicated) =>
+      copy("get", channel, dedicated, remotePath, part, onProgress, signal),
+    );
+    if (signal.aborted) throw new TransferCanceledError();
+    await fsp.rename(part, localPath);
+  } catch (err) {
+    await fsp.rm(part, { force: true }).catch(() => undefined);
+    throw err;
+  }
+}
+
+interface UploadTarget {
+  path: string;
+  /** Permission bits of the file being replaced, or null for a new file. */
+  mode: number | null;
+  existed: boolean;
+}
+
+/** Works out what an upload to `remotePath` will replace: follows a symlink to its target, refuses a folder. */
+export async function resolveUploadTarget(channel: SftpChannel, remotePath: string): Promise<UploadTarget> {
+  let st: Stats;
+  try {
+    st = await lstat(channel, remotePath);
+  } catch (err) {
+    if (!isNoSuchFile(err)) logger.warn("sftp", "Couldn't stat upload target; treating it as new", { remotePath, err });
+    return { path: remotePath, mode: null, existed: false };
+  }
+  let target = remotePath;
+  if (st.isSymbolicLink()) {
+    try {
+      target = await realpath(channel, remotePath);
+      st = await stat(channel, target);
+    } catch {
+      // Dangling link: nothing to write through to, so the upload replaces the link.
+      return { path: remotePath, mode: null, existed: true };
+    }
+  }
+  if (st.isDirectory()) throw new Error(`${remotePath} is a folder`);
+  return { path: target, mode: st.mode & 0o7777, existed: true };
+}
+
+/** Moves `temp` over `target`, never leaving the target missing or half-written. */
+export async function replaceRemote(
+  channel: SftpChannel,
+  temp: string,
+  target: string,
+  existed: boolean,
+): Promise<void> {
+  try {
+    await call((cb) => channel.ext_openssh_rename(temp, target, cb));
+    return;
+  } catch (err) {
+    // ssh2 throws synchronously when the server didn't advertise the extension.
+    if (!(err instanceof Error && /does not support/i.test(err.message))) throw err;
+  }
+  if (!existed) {
+    await rename(channel, temp, target);
+    return;
+  }
+  // Plain SFTP rename won't replace an existing file: swap via a backup, restoring it if the swap fails.
+  const backup = uploadBackupPath(target);
+  await rename(channel, target, backup);
+  try {
+    await rename(channel, temp, target);
+  } catch (err) {
+    await rename(channel, backup, target).catch((restoreErr) =>
+      logger.error("sftp", "Couldn't restore the original after a failed upload", { target, backup, restoreErr }),
+    );
+    throw err;
+  }
+  await unlink(channel, backup).catch((err) => logger.warn("sftp", "Couldn't remove upload backup", { backup, err }));
+}
+
+/** ".<name>.<random>.nexus-part" beside the target: hidden, and unique so two uploads to one file can't collide. */
+export function uploadTempPath(target: string): string {
+  return posix.join(
+    posix.dirname(target),
+    `.${posix.basename(target)}.${randomBytes(4).toString("hex")}${PART_SUFFIX}`,
+  );
+}
+
+/** Where the original goes during a backup-and-swap replace. */
+export function uploadBackupPath(target: string): string {
+  return posix.join(posix.dirname(target), `.${posix.basename(target)}.${randomBytes(4).toString("hex")}.nexus-backup`);
+}
+
+export async function sftpUpload(
+  channels: TransferChannels,
+  localPath: string,
+  remotePath: string,
+  onProgress: ProgressCallback,
+  signal: AbortSignal,
+): Promise<void> {
+  if (signal.aborted) throw new TransferCanceledError();
+  const state: { temp: string | null } = { temp: null };
+  try {
+    await withChannel(channels, async (channel, dedicated) => {
+      const target = await resolveUploadTarget(channel, remotePath);
+      const temp = uploadTempPath(target.path);
+      state.temp = temp;
+      try {
+        await copy("put", channel, dedicated, localPath, temp, onProgress, signal);
+      } catch (err) {
+        // A writable file in a folder we can't create files in (e.g. a group-writable config
+        // under /etc): no temp file was made, so fall back to writing the file in place, as before.
+        if (!target.existed || signal.aborted || !isPermissionDenied(err)) throw err;
+        state.temp = null;
+        logger.warn("sftp", "Can't create a temp file beside the target; writing it in place", { remotePath });
+        await copy("put", channel, dedicated, localPath, target.path, onProgress, signal);
+        return;
+      }
+      if (signal.aborted) throw new TransferCanceledError();
+      if (target.mode !== null) {
+        await chmod(channel, temp, target.mode).catch((err) =>
+          logger.warn("sftp", "Couldn't copy permissions onto the uploaded file", { remotePath, err }),
+        );
+      }
+      await replaceRemote(channel, temp, target.path, target.existed);
+      state.temp = null;
+    });
+  } catch (err) {
+    if (state.temp) {
+      // The transfer channel may be gone (cancel ends it), so clean up over the shared one.
+      const leftover = state.temp;
+      await Promise.resolve()
+        .then(() => unlink(channels.shared(), leftover))
+        .catch(() => undefined);
+    }
+    throw err;
+  }
+}
