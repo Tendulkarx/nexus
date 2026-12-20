@@ -9,6 +9,7 @@
  */
 import { logger } from "../logger.js";
 
+import { aiEndpointProblem } from "./ai-endpoint.js";
 import { appSettingsStore } from "./app-settings-store.js";
 
 const REQUEST_TIMEOUT_MS = 10_000;
@@ -23,6 +24,12 @@ const MAX_SUGGESTION_TOKENS = 40;
 export async function suggestCommand(partialCommand: string, recentHistory: string[]): Promise<string | null> {
   const config = await appSettingsStore.getAiSuggestConfig();
   if (!config.enabled || !config.endpoint) return null;
+  // Settings saved before the https rule existed could still hold an http:// endpoint.
+  const problem = aiEndpointProblem(config.endpoint);
+  if (problem) {
+    logger.warn("ai-completion-service", "Not sending suggestion request", { problem });
+    return null;
+  }
 
   const apiKey = await appSettingsStore.getDecryptedApiKey();
   if (!apiKey) return null;
@@ -58,6 +65,8 @@ export async function suggestCommand(partialCommand: string, recentHistory: stri
         ],
       }),
       signal: controller.signal,
+      // A redirect could carry the request (and the user's commands) somewhere else.
+      redirect: "error",
     });
 
     if (!response.ok) {

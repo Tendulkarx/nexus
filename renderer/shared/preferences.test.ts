@@ -10,6 +10,15 @@ import {
 } from "./preferences.js";
 
 describe("normalizePreferences", () => {
+  it("asks before quitting and before closing live sessions by default, and keeps a saved choice", () => {
+    expect(DEFAULT_PREFERENCES.sessions).toMatchObject({ confirmBeforeQuit: true, confirmCloseLiveSessions: true });
+    const prefs = normalizePreferences({ sessions: { confirmBeforeQuit: false, confirmCloseLiveSessions: "no" } });
+    expect(prefs.sessions.confirmBeforeQuit).toBe(false);
+    expect(prefs.sessions.confirmCloseLiveSessions).toBe(true);
+    const patched = applyPreferencesPatch(prefs, { sessions: { confirmCloseLiveSessions: false } });
+    expect(patched.sessions).toMatchObject({ confirmBeforeQuit: false, confirmCloseLiveSessions: false });
+  });
+
   it("fills everything from defaults when given nothing or garbage", () => {
     expect(normalizePreferences(undefined)).toEqual(DEFAULT_PREFERENCES);
     expect(normalizePreferences("nope")).toEqual(DEFAULT_PREFERENCES);
@@ -55,6 +64,21 @@ describe("normalizePreferences", () => {
     expect(normalizePreferences({ terminal: { fontFamily: "   " } }).terminal.fontFamily).toBe(
       DEFAULT_PREFERENCES.terminal.fontFamily,
     );
+  });
+});
+
+describe("files.showHiddenFiles", () => {
+  it("defaults to off and accepts only booleans", () => {
+    expect(DEFAULT_PREFERENCES.files.showHiddenFiles).toBe(false);
+    expect(normalizePreferences({}).files.showHiddenFiles).toBe(false);
+    expect(normalizePreferences({ files: { showHiddenFiles: true } }).files.showHiddenFiles).toBe(true);
+    expect(normalizePreferences({ files: { showHiddenFiles: "yes" } }).files.showHiddenFiles).toBe(false);
+  });
+
+  it("survives a patch to another files field", () => {
+    const current = normalizePreferences({ files: { showHiddenFiles: true } });
+    const next = applyPreferencesPatch(current, { files: { downloadDir: "~/Desktop" } });
+    expect(next.files).toEqual({ downloadDir: "~/Desktop", showHiddenFiles: true });
   });
 });
 

@@ -18,13 +18,20 @@
 #include <freerdp/client/disp.h>
 #include <freerdp/event.h>
 #include <freerdp/freerdp.h>
+#include <freerdp/error.h>
 #include <freerdp/gdi/gdi.h>
+#include <freerdp/input.h>
+#include <freerdp/scancode.h>
 #include <freerdp/settings.h>
+#include <winpr/handle.h>
 #include <winpr/synch.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <system_error>
+#include <thread>
+#include <utility>
 
 namespace {
 
@@ -66,6 +73,9 @@ void NexusChannelDisconnected(void* context, const ChannelDisconnectedEventArgs*
 }
 
 BOOL NexusPreConnect(freerdp* instance) {
+  // Stop() may have landed between RunLoop's last check and freerdp_connect
+  // resetting FreeRDP's abort state; bail out here rather than dial.
+  if (Ctx(instance->context)->backend->StopRequested()) return FALSE;
   rdpSettings* settings = instance->context->settings;
   // Software GDI rendering (no H.264/RemoteFX hardware decode path) — the
   // simplest correct starting point; codec negotiation for better
@@ -141,8 +151,9 @@ BOOL NexusPostConnect(freerdp* instance) {
 }
 
 void NexusPostDisconnect(freerdp* instance) {
-  auto* ctx = Ctx(instance->context);
-  if (ctx->onStatus && *ctx->onStatus) (*ctx->onStatus)(false, "RDP session disconnected");
+  // No status here: FreeRDP also calls this from inside a failed
+  // freerdp_connect(), before RdpBackend::RunLoop can report the specific
+  // reason, so RunLoop reports every outcome itself.
   if (instance->context->gdi) gdi_free(instance);
 }
 
@@ -159,6 +170,7 @@ DWORD NexusVerifyCertificateEx(freerdp* instance, const char* /*host*/, UINT16 /
                                 const char* /*common_name*/, const char* /*subject*/,
                                 const char* /*issuer*/, const char* fingerprint, DWORD /*flags*/) {
   auto* ctx = Ctx(instance->context);
+  if (ctx->backend->StopRequested()) return 0;
   if (ctx->onCertificateVerify && *ctx->onCertificateVerify) {
     (*ctx->onCertificateVerify)(fingerprint ? fingerprint : "");
   }
@@ -180,6 +192,7 @@ DWORD NexusVerifyChangedCertificateEx(freerdp* instance, const char* /*host*/, U
                                        const char* /*old_subject*/, const char* /*old_issuer*/,
                                        const char* /*old_fingerprint*/, DWORD /*flags*/) {
   auto* ctx = Ctx(instance->context);
+  if (ctx->backend->StopRequested()) return 0;
   if (ctx->onCertificateVerify && *ctx->onCertificateVerify) {
     (*ctx->onCertificateVerify)(new_fingerprint ? new_fingerprint : "");
   }
@@ -200,34 +213,128 @@ BOOL NexusAuthenticate(freerdp* instance, char** username, char** password, char
   return TRUE;
 }
 
+// Plain-words explanation of why a connection failed or dropped, shown as-is
+// in the Remote Desktop pane. Falls back to FreeRDP's own description.
+std::string DescribeError(UINT32 code, const char* prefix) {
+  switch (code) {
+    case FREERDP_ERROR_DNS_NAME_NOT_FOUND:
+      return "The server name couldn't be found. Check the host name.";
+    case FREERDP_ERROR_CONNECT_FAILED:
+    case FREERDP_ERROR_CONNECT_TRANSPORT_FAILED:
+      return "Couldn't reach the server. Check the host and port, and that the server accepts Remote Desktop connections.";
+    case FREERDP_ERROR_TLS_CONNECT_FAILED:
+      return "The secure (TLS) connection to the server failed.";
+    case FREERDP_ERROR_AUTHENTICATION_FAILED:
+    case FREERDP_ERROR_CONNECT_LOGON_FAILURE:
+    case FREERDP_ERROR_CONNECT_WRONG_PASSWORD:
+      return "The server rejected the user name or password.";
+    case FREERDP_ERROR_CONNECT_ACCOUNT_DISABLED:
+    case FREERDP_ERROR_CONNECT_ACCOUNT_RESTRICTION:
+    case FREERDP_ERROR_CONNECT_ACCOUNT_LOCKED_OUT:
+    case FREERDP_ERROR_CONNECT_ACCOUNT_EXPIRED:
+      return "This account can't sign in right now (it's disabled, locked, expired or restricted).";
+    case FREERDP_ERROR_CONNECT_PASSWORD_EXPIRED:
+    case FREERDP_ERROR_CONNECT_PASSWORD_MUST_CHANGE:
+    case FREERDP_ERROR_CONNECT_PASSWORD_CERTAINLY_EXPIRED:
+      return "The password has expired and must be changed before you can sign in.";
+    case FREERDP_ERROR_INSUFFICIENT_PRIVILEGES:
+      return "This account isn't allowed to use Remote Desktop on that server.";
+    case FREERDP_ERROR_SERVER_DENIED_CONNECTION:
+      return "The server refused the connection.";
+    case FREERDP_ERROR_CONNECT_CANCELLED:
+      return "The connection was cancelled (the certificate wasn't trusted, or the connection was closed).";
+    default:
+      break;
+  }
+  const char* detail = freerdp_get_last_error_string(code);
+  return std::string(prefix) + (detail && *detail ? detail : "unknown error");
+}
+
 }  // namespace
 
 namespace nexus {
 
-RdpBackend::RdpBackend() = default;
-RdpBackend::~RdpBackend() { Stop(); }
+namespace {
+// Upper bound on queued input so a stalled worker can't grow memory without
+// limit; extra events are dropped (the user just retypes).
+constexpr size_t kMaxQueuedInput = 1024;
+}  // namespace
+
+RdpBackend::RdpBackend() {
+  // Manual-reset event (WinPR doesn't implement auto-reset ones): wakes the
+  // worker's WaitForMultipleObjects when input is queued or Stop() is called;
+  // the worker resets it before draining the queue.
+  inputEvent_ = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+}
+
+RdpBackend::~RdpBackend() {
+  // Only reached once the worker (which holds a shared_ptr) has exited, or
+  // if Start() was never called — so nothing can be waiting on the handle.
+  stopRequested_.store(true);
+  if (inputEvent_) CloseHandle(static_cast<HANDLE>(inputEvent_));
+}
 
 void RdpBackend::Start(const RdpConnectOptions& options, FrameCallback onFrame, DisplayStatusCallback onStatus,
                         CertificateVerifyCallback onCertificateVerify) {
-  thread_ = std::thread([this, options, onFrame = std::move(onFrame), onStatus = std::move(onStatus),
-                          onCertificateVerify = std::move(onCertificateVerify)]() mutable {
-    RunLoop(options, std::move(onFrame), std::move(onStatus), std::move(onCertificateVerify));
-  });
+  if (started_.exchange(true)) return;
+  if (!inputEvent_) {
+    if (onStatus) onStatus(false, "Couldn't start the Remote Desktop connection (event setup failed).");
+    return;
+  }
+  // The worker keeps the backend alive until it has finished tearing down,
+  // however long after Stop() that is — see the threading notes in the header.
+  std::shared_ptr<RdpBackend> self = shared_from_this();
+  try {
+    std::thread([self, options, onFrame = std::move(onFrame), onStatus = std::move(onStatus),
+                 onCertificateVerify = std::move(onCertificateVerify)]() mutable {
+      self->RunLoop(std::move(options), std::move(onFrame), std::move(onStatus), std::move(onCertificateVerify));
+    }).detach();
+  } catch (const std::system_error&) {
+    // std::thread's constructor only throws when the OS refuses a thread;
+    // onStatus was moved into the lambda that never ran, so nothing to call.
+    stopRequested_.store(true);
+  }
 }
 
 void RdpBackend::RunLoop(RdpConnectOptions options, FrameCallback onFrame, DisplayStatusCallback onStatus,
                           CertificateVerifyCallback onCertificateVerify) {
+  // Callbacks are gated on stopRequested_ so nothing reaches the view or JS
+  // after Stop(). Only the first failure is reported: FreeRDP's
+  // PostDisconnect would otherwise replace a specific "connection lost"
+  // reason with a generic one.
+  bool failureReported = false;
+  DisplayStatusCallback status = [this, &failureReported, onStatus = std::move(onStatus)](
+                                     bool connected, const std::string& message) {
+    if (stopRequested_.load() || !onStatus) return;
+    if (!connected) {
+      if (failureReported) return;
+      failureReported = true;
+    }
+    onStatus(connected, message);
+  };
+  FrameCallback frame = [this, onFrame = std::move(onFrame)](const uint8_t* bgra, int w, int h) {
+    if (!stopRequested_.load() && onFrame) onFrame(bgra, w, h);
+  };
+  CertificateVerifyCallback certVerify = [this, onCertificateVerify = std::move(onCertificateVerify)](
+                                             const std::string& fingerprint) {
+    if (!stopRequested_.load() && onCertificateVerify) onCertificateVerify(fingerprint);
+  };
+
+  if (stopRequested_.load()) return;
+
   // Wires up the lookup table generated from every statically-linked channel
   // (see scripts/build-freerdp.sh — "disp"/"drdynvc" here) so
   // freerdp_client_load_channels can actually find them. Normally done for
   // you by client-common's own freerdp_client_context_new(), but we build
   // the freerdp* instance by hand below instead of going through that, so it
-  // never happens unless we call it ourselves. Idempotent and process-global
-  // — harmless to call on every RunLoop, but only actually needs to happen
-  // once.
+  // never happens unless we call it ourselves. Idempotent and process-global.
   freerdp_register_addin_provider(freerdp_channels_load_static_addin_entry, 0);
 
   freerdp* instance = freerdp_new();
+  if (!instance) {
+    status(false, "Couldn't start the Remote Desktop client.");
+    return;
+  }
   instance->ContextSize = sizeof(NexusRdpContext);
   instance->PreConnect = NexusPreConnect;
   instance->PostConnect = NexusPostConnect;
@@ -244,16 +351,15 @@ void RdpBackend::RunLoop(RdpConnectOptions options, FrameCallback onFrame, Displ
   instance->LoadChannels = freerdp_client_load_channels;
 
   if (!freerdp_context_new(instance)) {
-    onStatus(false, "Failed to initialize RDP context");
+    status(false, "Couldn't start the Remote Desktop client (context setup failed).");
     freerdp_free(instance);
     return;
   }
-  instance_ = reinterpret_cast<rdp_freerdp*>(instance);
 
   auto* ctx = reinterpret_cast<NexusRdpContext*>(instance->context);
-  ctx->onFrame = &onFrame;
-  ctx->onStatus = &onStatus;
-  ctx->onCertificateVerify = &onCertificateVerify;
+  ctx->onFrame = &frame;
+  ctx->onStatus = &status;
+  ctx->onCertificateVerify = &certVerify;
   ctx->backend = this;
   PubSub_SubscribeChannelConnected(instance->context->pubSub, NexusChannelConnected);
   PubSub_SubscribeChannelDisconnected(instance->context->pubSub, NexusChannelDisconnected);
@@ -265,27 +371,58 @@ void RdpBackend::RunLoop(RdpConnectOptions options, FrameCallback onFrame, Displ
   freerdp_settings_set_string(settings, FreeRDP_Password, options.password.c_str());
   if (!options.domain.empty()) freerdp_settings_set_string(settings, FreeRDP_Domain, options.domain.c_str());
 
-  if (!freerdp_connect(instance)) {
-    UINT32 errorCode = freerdp_get_last_error(instance->context);
-    onStatus(false, std::string("Failed to connect: ") + freerdp_get_last_error_string(errorCode));
+  // Publish the instance so Stop() can abort it. Checking stopRequested_
+  // under the same lock Stop() sets it under means either Stop() sees the
+  // instance (and aborts it) or we see the stop request here.
+  bool stopEarly;
+  {
+    std::lock_guard<std::mutex> lock(instanceMutex_);
+    instance_ = reinterpret_cast<rdp_freerdp*>(instance);
+    stopEarly = stopRequested_.load();
+  }
+  auto release = [this, instance]() {
+    {
+      std::lock_guard<std::mutex> lock(instanceMutex_);
+      instance_ = nullptr;
+    }
     freerdp_context_free(instance);
     freerdp_free(instance);
-    instance_ = nullptr;
+  };
+  if (stopEarly) {
+    release();
     return;
   }
 
-  // onStatus(true, "") already fired from NexusPostConnect on successful
-  // negotiation — freerdp_connect() returning TRUE confirms that happened.
+  // Blocks (on this worker only) through DNS, TCP, TLS/NLA and any
+  // certificate prompt. Stop() cuts it short via freerdp_abort_connect_context.
+  if (!freerdp_connect(instance)) {
+    UINT32 errorCode = freerdp_get_last_error(instance->context);
+    status(false, DescribeError(errorCode, "Couldn't connect: "));
+    release();
+    return;
+  }
 
-  HANDLE handles[64];
+  // onStatus(true, "") already fired from NexusPostConnect.
+  SetInputAccepted(true);
+
+  HANDLE handles[MAXIMUM_WAIT_OBJECTS];
   while (!stopRequested_.load()) {
-    DWORD count = freerdp_get_event_handles(instance->context, handles, 64);
-    if (count == 0) break;
-    DWORD status = WaitForMultipleObjects(count, handles, FALSE, 100);
-    if (status == WAIT_FAILED) {
-      onStatus(false, "RDP event wait failed");
+    // Leave one slot for our own input/stop event.
+    DWORD count = freerdp_get_event_handles(instance->context, handles, MAXIMUM_WAIT_OBJECTS - 1);
+    if (count == 0) {
+      status(false, "The Remote Desktop connection failed (no event handles).");
       break;
     }
+    handles[count++] = static_cast<HANDLE>(inputEvent_);
+    DWORD waitStatus = WaitForMultipleObjects(count, handles, FALSE, 100);
+    if (waitStatus == WAIT_FAILED) {
+      status(false, "The Remote Desktop connection failed (event wait failed).");
+      break;
+    }
+    if (stopRequested_.load()) break;
+    // Reset before draining so input queued during the drain re-signals.
+    ResetEvent(static_cast<HANDLE>(inputEvent_));
+    DrainInput(instance);
     // The 100ms wait timeout above (not just real socket activity) is what
     // gives this a steady cadence to debounce against, even during a rapid
     // run of RequestResize calls from window-drag resizing.
@@ -293,24 +430,25 @@ void RdpBackend::RunLoop(RdpConnectOptions options, FrameCallback onFrame, Displ
     if (!freerdp_check_event_handles(instance->context)) {
       UINT32 errorCode = freerdp_get_last_error(instance->context);
       if (errorCode != FREERDP_ERROR_SUCCESS) {
-        onStatus(false, std::string("RDP connection lost: ") + freerdp_get_last_error_string(errorCode));
+        status(false, DescribeError(errorCode, "The connection was lost: "));
+      } else {
+        status(false, "The remote computer ended the session.");
       }
       break;
     }
   }
 
+  SetInputAccepted(false);
   freerdp_disconnect(instance);
-  freerdp_context_free(instance);
-  freerdp_free(instance);
-  instance_ = nullptr;
+  release();
 }
 
 void RdpBackend::RequestResize(int width, int height) {
-  // Just records the request — RunLoop's thread (the only one allowed to
-  // touch the `freerdp*` instance) applies it via MaybeApplyPendingResize.
-  // Safe to call from any thread, including in a tight burst from a window
-  // being drag-resized: the atomics here are cheap, and MaybeApplyPendingResize
-  // debounces the actual channel send.
+  // Just records the request — the worker (the only thread allowed to touch
+  // the `freerdp*` instance) applies it via MaybeApplyPendingResize. Ignore
+  // zero/negative sizes (a hidden or collapsed pane) rather than asking the
+  // server for its minimum desktop size.
+  if (width <= 0 || height <= 0) return;
   pendingWidth_.store(width);
   pendingHeight_.store(height);
   resizePending_.store(true);
@@ -332,7 +470,7 @@ void RdpBackend::MaybeApplyPendingResize(void* freerdpInstance) {
   auto* ctx = Ctx(instance->context);
   // Null until the server (a) supports MS-RDPEDISP and (b) has finished
   // negotiating the "disp" dynamic virtual channel (see NexusChannelConnected)
-  // — silently a no-op otherwise, same as VncBackend's best-effort resize.
+  // — silently a no-op otherwise.
   if (!ctx->disp || !ctx->disp->SendMonitorLayout) return;
 
   width = std::clamp(width, static_cast<int>(DISPLAY_CONTROL_MIN_MONITOR_WIDTH),
@@ -364,28 +502,90 @@ void RdpBackend::MaybeApplyPendingResize(void* freerdpInstance) {
   ctx->disp->SendMonitorLayout(ctx->disp, 1, &layout);
 }
 
+void RdpBackend::SetInputAccepted(bool accepted) {
+  std::lock_guard<std::mutex> lock(inputMutex_);
+  inputAccepted_ = accepted;
+  if (!accepted) inputQueue_.clear();
+}
+
+void RdpBackend::EnqueueInput(const InputEvent& event) {
+  if (stopRequested_.load()) return;
+  {
+    std::lock_guard<std::mutex> lock(inputMutex_);
+    if (!inputAccepted_ || inputQueue_.size() >= kMaxQueuedInput) return;
+    inputQueue_.push_back(event);
+  }
+  SetEvent(static_cast<HANDLE>(inputEvent_));
+}
+
+void RdpBackend::DrainInput(void* freerdpInstance) {
+  std::deque<InputEvent> batch;
+  {
+    std::lock_guard<std::mutex> lock(inputMutex_);
+    batch.swap(inputQueue_);
+  }
+  if (batch.empty()) return;
+  auto* instance = reinterpret_cast<freerdp*>(freerdpInstance);
+  rdpInput* input = instance->context->input;
+  for (const InputEvent& e : batch) {
+    if (stopRequested_.load()) return;
+    if (e.kind == InputEvent::Kind::Pointer) {
+      UINT16 x = static_cast<UINT16>(std::max(0, e.x));
+      UINT16 y = static_cast<UINT16>(std::max(0, e.y));
+      bool wasDown = (lastButtonMask_ & 1) != 0;
+      bool isDown = (e.buttonMask & 1) != 0;
+      UINT16 flags = PTR_FLAGS_MOVE;
+      if (isDown && !wasDown) flags = PTR_FLAGS_DOWN | PTR_FLAGS_BUTTON1;
+      else if (!isDown && wasDown) flags = PTR_FLAGS_BUTTON1;  // button release
+      lastButtonMask_ = e.buttonMask;
+      freerdp_input_send_mouse_event(input, flags, x, y);
+    } else {
+      freerdp_input_send_keyboard_event_ex(input, e.down ? TRUE : FALSE, FALSE, e.scancode);
+    }
+  }
+}
+
 void RdpBackend::SendPointerEvent(int x, int y, int buttonMask) {
-  auto* instance = reinterpret_cast<freerdp*>(instance_);
-  if (!instance || !instance->context) return;
-  UINT16 flags = PTR_FLAGS_MOVE;
-  if (buttonMask & 1) flags |= PTR_FLAGS_DOWN | PTR_FLAGS_BUTTON1;
-  freerdp_input_send_mouse_event(instance->context->input, flags, static_cast<UINT16>(x), static_cast<UINT16>(y));
+  InputEvent e;
+  e.kind = InputEvent::Kind::Pointer;
+  e.x = x;
+  e.y = y;
+  e.buttonMask = buttonMask;
+  EnqueueInput(e);
 }
 
 void RdpBackend::SendKeyEvent(uint32_t scancode, bool down) {
-  auto* instance = reinterpret_cast<freerdp*>(instance_);
-  if (!instance || !instance->context) return;
-  UINT16 flags = down ? KBD_FLAGS_DOWN : KBD_FLAGS_RELEASE;
-  freerdp_input_send_keyboard_event(instance->context->input, flags, static_cast<UINT8>(scancode));
+  InputEvent e;
+  e.kind = InputEvent::Kind::Key;
+  e.scancode = MAKE_RDP_SCANCODE(scancode & 0xFF, FALSE);
+  e.down = down;
+  EnqueueInput(e);
+}
+
+void RdpBackend::SendCtrlAltDel() {
+  const uint32_t sequence[][2] = {
+      {RDP_SCANCODE_LCONTROL, 1}, {RDP_SCANCODE_LMENU, 1}, {RDP_SCANCODE_DELETE, 1},
+      {RDP_SCANCODE_DELETE, 0},   {RDP_SCANCODE_LMENU, 0}, {RDP_SCANCODE_LCONTROL, 0},
+  };
+  for (const auto& step : sequence) {
+    InputEvent e;
+    e.kind = InputEvent::Kind::Key;
+    e.scancode = step[0];
+    e.down = step[1] != 0;
+    EnqueueInput(e);
+  }
 }
 
 bool RdpBackend::AwaitCertificateTrust() {
   std::unique_lock<std::mutex> lock(certMutex_);
+  if (stopRequested_.load()) return false;
   certDecisionPending_ = true;
   certDecisionReady_ = false;
-  certCv_.wait(lock, [this] { return certDecisionReady_; });
+  // stopRequested_ is part of the predicate: Stop() can land before this
+  // wait starts (no decision will ever come) and still wakes it.
+  certCv_.wait(lock, [this] { return certDecisionReady_ || stopRequested_.load(); });
   certDecisionPending_ = false;
-  return certTrusted_;
+  return certDecisionReady_ && certTrusted_ && !stopRequested_.load();
 }
 
 void RdpBackend::ResolveCertificateTrust(bool trusted) {
@@ -393,19 +593,34 @@ void RdpBackend::ResolveCertificateTrust(bool trusted) {
   if (!certDecisionPending_) return;  // nothing waiting — stale/duplicate call, ignore
   certTrusted_ = trusted;
   certDecisionReady_ = true;
-  certCv_.notify_one();
+  certCv_.notify_all();
 }
 
 void RdpBackend::Stop() {
-  stopRequested_.store(true);
-  // If RunLoop's thread is currently blocked inside AwaitCertificateTrust
-  // (waiting on a trust decision that will now never come — e.g. the user
-  // closed the Remote Desktop tab while the prompt was up), rejecting it here
-  // is what lets that thread unblock, fail the connect attempt, and exit —
-  // otherwise thread_.join() below would hang forever. A no-op if nothing is
-  // currently pending.
-  ResolveCertificateTrust(false);
-  if (thread_.joinable()) thread_.join();
+  if (stopRequested_.exchange(true)) return;
+
+  // Wake a certificate wait. Taking certMutex_ after setting the flag means
+  // the waiter is either about to check the predicate (and sees the flag) or
+  // already waiting (and gets the notify) — no lost wake-up.
+  {
+    std::lock_guard<std::mutex> lock(certMutex_);
+  }
+  certCv_.notify_all();
+
+  // Cancel an in-progress freerdp_connect() (DNS/TCP/TLS waits honour the
+  // abort event) or make the event loop's next check fail. Under
+  // instanceMutex_ so the worker can't free the instance meanwhile.
+  {
+    std::lock_guard<std::mutex> lock(instanceMutex_);
+    auto* instance = reinterpret_cast<freerdp*>(instance_);
+    if (instance && instance->context) freerdp_abort_connect_context(instance->context);
+  }
+
+  // Wake the event loop so it notices stopRequested_ now rather than at the
+  // next 100ms tick, and drop queued input.
+  SetInputAccepted(false);
+  if (inputEvent_) SetEvent(static_cast<HANDLE>(inputEvent_));
+  // No join: the worker finishes on its own and releases its shared_ptr.
 }
 
 }  // namespace nexus

@@ -1,11 +1,6 @@
+import * as React from "react";
 import type { ComponentType } from "react";
-import { RadarIcon, NetworkIcon, DiffIcon, FolderTreeIcon, BeerIcon, CalendarClockIcon } from "lucide-react";
-import { PortScannerTool } from "./port-scanner";
-import { NetworkScannerTool } from "./network-scanner";
-import { DiffTool } from "./diff-tool";
-import { FolderCompareTool } from "./folder-compare";
-import { HomebrewTool } from "./homebrew-tool";
-import { CronTool } from "./cron-tool";
+import { Loader2Icon, RadarIcon, NetworkIcon, DiffIcon, FolderTreeIcon, BeerIcon, CalendarClockIcon } from "lucide-react";
 import type { ToolId } from "./tool-tabs";
 
 export const TOOL_ICONS: Record<ToolId, ComponentType<{ className?: string }>> = {
@@ -17,16 +12,34 @@ export const TOOL_ICONS: Record<ToolId, ComponentType<{ className?: string }>> =
   cron: CalendarClockIcon,
 };
 
-const TOOL_COMPONENTS: Record<ToolId, ComponentType> = {
-  "port-scanner": PortScannerTool,
-  "network-scanner": NetworkScannerTool,
-  diff: DiffTool,
-  "folder-compare": FolderCompareTool,
-  homebrew: HomebrewTool,
-  cron: CronTool,
+/** Props every tool may use: whether its tab is in front (e.g. to stop polling while hidden). */
+export interface ToolProps {
+  isVisible: boolean;
+}
+
+// Each tool is its own chunk, loaded the first time its tab opens.
+const TOOL_COMPONENTS: Record<ToolId, React.LazyExoticComponent<ComponentType<ToolProps>>> = {
+  "port-scanner": React.lazy(() => import("./port-scanner").then((m) => ({ default: m.PortScannerTool }))),
+  "network-scanner": React.lazy(() => import("./network-scanner").then((m) => ({ default: m.NetworkScannerTool }))),
+  diff: React.lazy(() => import("./diff-tool").then((m) => ({ default: m.DiffTool }))),
+  "folder-compare": React.lazy(() => import("./folder-compare").then((m) => ({ default: m.FolderCompareTool }))),
+  homebrew: React.lazy(() => import("./homebrew-tool").then((m) => ({ default: m.HomebrewTool }))),
+  cron: React.lazy(() => import("./cron-tool").then((m) => ({ default: m.CronTool }))),
 };
 
-export function ToolView({ id }: { id: ToolId }) {
-  const Tool = TOOL_COMPONENTS[id];
-  return <Tool />;
+function ToolFallback() {
+  return (
+    <div className="h-full flex items-center justify-center" aria-busy="true">
+      <Loader2Icon className="size-4 animate-spin text-tertiary" aria-label="Loading" />
+    </div>
+  );
 }
+
+export const ToolView = React.memo(function ToolView({ id, isVisible = true }: { id: ToolId; isVisible?: boolean }) {
+  const Tool = TOOL_COMPONENTS[id];
+  return (
+    <React.Suspense fallback={<ToolFallback />}>
+      <Tool isVisible={isVisible} />
+    </React.Suspense>
+  );
+});

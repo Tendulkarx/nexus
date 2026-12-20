@@ -15,6 +15,17 @@ import {
   type VncCredentials,
   type VncDataEvent,
   type VncClosedEvent,
+  type VncAckMessage,
+  type TerminalAckEvent,
+  type TransferActiveEvent,
+  type TransferCheckConflictsRequest,
+  type TransferCheckConflictsResult,
+  type TransferFolderRequest,
+  type TransferFolderResult,
+  type SyncCancelRequest,
+  type AuthPromptEvent,
+  type AuthRespondRequest,
+  type SavedForwardRule,
   type X11Status,
   type LocalServerConfig,
   type LocalServerStatus,
@@ -238,6 +249,12 @@ export const ipc = {
     onDone: (handler: (payload: TransferDoneEvent) => void) => on<TransferDoneEvent>(IPC.transfer.done, handler),
     onError: (handler: (payload: TransferErrorEvent) => void) => on<TransferErrorEvent>(IPC.transfer.error, handler),
     onQueued: (handler: (payload: TransferItem) => void) => on<TransferItem>(IPC.transfer.queued, handler),
+    onActive: (handler: (payload: TransferActiveEvent) => void) => on<TransferActiveEvent>(IPC.transfer.active, handler),
+    /** Which targets already exist on the destination side (for the Replace / Skip / Keep Both sheet). */
+    checkConflicts: (req: TransferCheckConflictsRequest) =>
+      invoke<TransferCheckConflictsResult>(IPC.transfer.checkConflicts, req),
+    uploadFolder: (req: TransferFolderRequest) => invoke<TransferFolderResult>(IPC.transfer.uploadFolder, req),
+    downloadFolder: (req: TransferFolderRequest) => invoke<TransferFolderResult>(IPC.transfer.downloadFolder, req),
   },
 
   // Directory sync
@@ -246,6 +263,7 @@ export const ipc = {
     execute: (req: SyncExecuteRequest) => invoke<SyncExecuteResult>(IPC.sync.execute, req),
     diff: (req: SyncDiffRequest) => invoke<SyncDiffResult>(IPC.sync.diff, req),
     onProgress: (handler: (payload: SyncProgressEvent) => void) => on<SyncProgressEvent>(IPC.sync.progress, handler),
+    cancel: (req: SyncCancelRequest) => invoke<OkResult>(IPC.sync.cancel, req),
   },
 
   // Terminal
@@ -256,6 +274,8 @@ export const ipc = {
     send: (payload: TerminalInputEvent) => window.nexusAPI.ipc.send(IPC.terminal.input, payload),
     onData: (handler: (payload: TerminalDataEvent) => void) => on<TerminalDataEvent>(IPC.terminal.data, handler),
     onExit: (handler: (payload: TerminalExitEvent) => void) => on<TerminalExitEvent>(IPC.terminal.exit, handler),
+    /** Flow control: characters xterm has finished parsing (see shared/flow-control.ts). */
+    ack: (payload: TerminalAckEvent) => window.nexusAPI.ipc.send(IPC.terminal.ack, payload),
   },
 
   // Remote Desktop (rdp) — no pixel data crosses IPC, see ipc-contract.ts
@@ -276,6 +296,16 @@ export const ipc = {
     list: (req: PortForwardListRequest) => invoke<PortForwardRule[]>(IPC.portForward.list, req),
     onUpdate: (handler: (payload: PortForwardUpdateEvent) => void) =>
       on<PortForwardUpdateEvent>(IPC.portForward.update, handler),
+    /** Saved per-profile tunnel rules (auto-started when a session for the profile connects). */
+    listSaved: (req: { profileId: string }) => invoke<SavedForwardRule[]>(IPC.portForwardRules.listSaved, req),
+    saveRule: (rule: SavedForwardRule) => invoke<SavedForwardRule>(IPC.portForwardRules.saveRule, rule),
+    deleteRule: (req: { id: string }) => invoke<OkResult>(IPC.portForwardRules.deleteRule, req),
+  },
+
+  // Interactive sign-in (keyboard-interactive / MFA codes, missing passwords)
+  auth: {
+    onPrompt: (handler: (payload: AuthPromptEvent) => void) => on<AuthPromptEvent>(IPC.auth.prompt, handler),
+    respond: (req: AuthRespondRequest) => invoke<OkResult>(IPC.auth.respond, req),
   },
 
   // VNC viewer byte channels (see workspace/remote-desktop/vnc-channel.ts)
@@ -286,6 +316,7 @@ export const ipc = {
     credentials: (req: VncOpenRequest) => invoke<VncCredentials>(IPC.vnc.credentials, req),
     onData: (handler: (payload: VncDataEvent) => void) => on<VncDataEvent>(IPC.vnc.data, handler),
     onClosed: (handler: (payload: VncClosedEvent) => void) => on<VncClosedEvent>(IPC.vnc.closed, handler),
+    ack: (msg: VncAckMessage) => window.nexusAPI.ipc.send(IPC.vnc.ack, msg),
   },
 
   // Settings-window preferences (see shared/preferences.ts and lib/preferences.ts)

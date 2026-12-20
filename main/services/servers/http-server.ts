@@ -2,9 +2,10 @@
  * Read-only static file server for one folder, with plain directory listings
  * (an index.html in a folder is served instead). GET and HEAD only.
  */
-import { createReadStream, promises as fs } from "fs";
+import { promises as fs } from "fs";
 import * as http from "http";
 import * as path from "path";
+import { pipeline } from "stream/promises";
 
 import { OutsideRootError, resolveExisting } from "./path-safety.js";
 
@@ -94,18 +95,37 @@ export const startHttpServer: ServerStarter = async ({ config, host, log }) => {
             return;
           }
         }
+        // Open before sending headers, so an unreadable file is a 403/404 rather than a broken 200.
+        const fh = req.method === "HEAD" ? null : await fs.open(target, "r");
         res.writeHead(200, {
           "Content-Type": CONTENT_TYPES[path.extname(target).toLowerCase()] ?? "application/octet-stream",
           "Content-Length": stat.size,
         });
-        if (req.method === "HEAD") return void res.end();
-        createReadStream(target).pipe(res);
-        log(`${req.socket.remoteAddress} GET ${urlPath} → 200 (${stat.size} bytes)`);
+        if (!fh) return void res.end();
+        // pipeline, not pipe: a read error mid-send or a client that goes away must end this
+        // response, not crash the app or leak the file descriptor (the stream closes the handle).
+        try {
+          await pipeline(fh.createReadStream(), res);
+          log(`${req.socket.remoteAddress} GET ${urlPath} → 200 (${stat.size} bytes)`);
+        } catch (err) {
+          log(`${req.socket.remoteAddress} GET ${urlPath} → aborted (${err instanceof Error ? err.message : String(err)})`);
+          if (!res.destroyed) res.destroy();
+        }
       } catch (err) {
+        if (res.headersSent) {
+          res.destroy();
+          return;
+        }
         if (err instanceof OutsideRootError) return respond(403, "Forbidden");
-        respond(404, "Not found");
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT" || code === "ENOTDIR") return respond(404, "Not found");
+        if (code === "EACCES" || code === "EPERM") return respond(403, "Forbidden");
+        respond(500, "Server error");
       }
-    })();
+    })().catch(() => {
+      // respond() itself failed (socket already gone): nothing more to do.
+      if (!res.destroyed) res.destroy();
+    });
   });
 
   await new Promise<void>((resolve, reject) => {

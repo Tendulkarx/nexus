@@ -1,89 +1,140 @@
 // Main process entry point. Registers app-feature IPC handlers plus a small
-// set of "native bridge" handlers (dialog, shell, nativeTheme, Menu) that
-// Electron doesn't auto-wire but that the preload/renderer actually call.
-import * as fs from "fs";
-import * as path from "path";
-import { fileURLToPath, pathToFileURL } from "url";
+// set of "native bridge" handlers (dialog, nativeTheme, context-menu popup)
+// that Electron doesn't auto-wire but that the preload/renderer actually call.
+import { pathToFileURL } from "url";
 
-import { app, BrowserWindow, Menu, shell, dialog, nativeTheme, ipcMain, protocol, net } from "electron";
-import type { MenuItemConstructorOptions } from "electron";
-// electron-updater ships as CommonJS with no real named exports — under
-// Node ESM ("type": "module" in package.json) it must be imported via its
-// default export and destructured, not `import { autoUpdater } from ...`.
-import electronUpdaterPkg from "electron-updater";
-const { autoUpdater } = electronUpdaterPkg;
+import { app, BrowserWindow, Menu, shell, dialog, nativeTheme, ipcMain, protocol, net, screen } from "electron";
+import type { BaseWindow, MenuItemConstructorOptions, MessageBoxOptions } from "electron";
 
+import { buildMenuTemplate } from "./app-menu.js";
 import { registerHandlers } from "./handlers/index.js";
-import { getPreloadPath, getWindowUrl } from "./windows/window-paths.js";
+import { quitWarning, settleWithin } from "./quit-flow.js";
+import { isExternalLinkAllowed } from "./windows/app-url.js";
+import { getPreloadPath, getWindowUrl, isOwnAppUrl } from "./windows/window-paths.js";
 import { openSettingsWindow } from "./windows/settings-window.js";
 import { connectionSyncService } from "./services/connection-sync-service.js";
 import { editManager } from "./services/edit-manager.js";
-import { prepareDragDownload } from "./services/drag-download.js";
+import { cleanupDragDownloads, prepareDragDownload } from "./services/drag-download.js";
+import { flushAllDataStores } from "./services/data-store.js";
+import { emitToRenderer } from "./services/ipc-emitter.js";
 import { portForwardManager } from "./services/port-forward-manager.js";
 import { sessionManager } from "./services/session-manager.js";
 import { terminalService } from "./services/terminal-service.js";
 import { scanService } from "./services/tools/scan-service.js";
 import { homebrewService } from "./services/tools/homebrew.js";
 import { serverManager } from "./services/servers/server-manager.js";
-import { appSettingsStore, type ThemeSource } from "./services/app-settings-store.js";
+import { appSettingsStore } from "./services/app-settings-store.js";
+import { authPrompts } from "./services/auth-prompts.js";
 import { transferManager } from "./services/transfer-manager.js";
+import { createWindowStateStorage, fitToWorkArea, trackWindowState, type Rect } from "./services/window-state.js";
 import { logger } from "./logger.js";
+import { IPC } from "../renderer/shared/ipc-contract.js";
+import { MENU_ACTIONS } from "../renderer/shared/menu-actions.js";
 import type { Shortcuts } from "../renderer/shared/shortcuts.js";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-// Privileged scheme for dragging a remote file out to Finder (renderer sets a
-// "DownloadURL" drag-data entry pointing at nexus-drag://<sessionId>/<path>;
-// Chromium fetches it only once the OS drop target actually accepts the
-// file). Must be registered before the app is ready.
-protocol.registerSchemesAsPrivileged([
-  { scheme: "nexus-drag", privileges: { standard: true, supportFetchAPI: true, stream: true, corsEnabled: true } },
-]);
-
-// ── IPC Handlers ──────────────────────────────────────────────────────
-registerHandlers();
-registerNativeBridgeHandlers();
+// ── Crash safety ──────────────────────────────────────────────────────
+// A stray throw in a socket callback or a forgotten .catch() must not take
+// every open session down with it. Log it and keep running.
+process.on("uncaughtException", (error) => {
+  logger.error("main", "Uncaught exception", error);
+});
+process.on("unhandledRejection", (reason) => {
+  logger.error("main", "Unhandled promise rejection", reason);
+});
 
 // ── State ─────────────────────────────────────────────────────────────
 let mainWindow: BrowserWindow | null = null;
+let mainWindowCreation: Promise<BrowserWindow> | null = null;
+let stopDockUpdates: (() => void) | null = null;
+
+let lastDockBadge = "";
+let lastDockProgress = -1;
+
+const windowStateStorage = createWindowStateStorage();
+const MAIN_WINDOW_MIN_SIZE = { width: 900, height: 520 };
+
+/** How long quitting waits for sessions, servers and forwards to close before giving up on them. */
+const QUIT_CLEANUP_TIMEOUT_MS = 3000;
+type QuitState = "running" | "confirming" | "cleaning" | "done";
+let quitState: QuitState = "running";
+
+function start(): void {
+  // Privileged scheme for dragging a remote file out to Finder (renderer sets a
+  // "DownloadURL" drag-data entry pointing at nexus-drag://<sessionId>/<path>;
+  // Chromium fetches it only once the OS drop target actually accepts the
+  // file). Must be registered before the app is ready.
+  protocol.registerSchemesAsPrivileged([
+    { scheme: "nexus-drag", privileges: { standard: true, supportFetchAPI: true, stream: true, corsEnabled: true } },
+  ]);
+
+  registerHandlers();
+  registerNativeBridgeHandlers();
+  registerNavigationGuards();
+  registerLifecycleHandlers();
+
+  app.whenReady().then(async () => {
+    // Before any window opens, or menus and the first frame use the macOS appearance instead.
+    nativeTheme.themeSource = await appSettingsStore.getThemeSource();
+    setupApplicationMenu((await appSettingsStore.getPreferences()).shortcuts);
+    appSettingsStore.onPreferencesChanged((prefs) => setupApplicationMenu(prefs.shortcuts));
+    registerDragDownloadProtocol();
+    try {
+      await createMainWindow();
+    } catch (error) {
+      logger.error("main", "Failed to create main window", error);
+    }
+    void checkForUpdates();
+    stopDockUpdates = transferManager.onChange(updateDockTransferProgress);
+    void connectionSyncService.init();
+  });
+}
 
 // ── Window creation ───────────────────────────────────────────────────
-async function createMainWindow() {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    logger.debug("main", "Main window already exists, skipping creation");
-    return;
+/** The main window, or null once it has been closed. */
+function getMainWindow(): BrowserWindow | null {
+  return mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+}
+
+/** Creates the main window, or returns the existing one (also while it's still being created). */
+function createMainWindow(): Promise<BrowserWindow> {
+  const existing = getMainWindow();
+  if (existing) return Promise.resolve(existing);
+  if (!mainWindowCreation) {
+    mainWindowCreation = buildMainWindow().finally(() => {
+      mainWindowCreation = null;
+    });
   }
+  return mainWindowCreation;
+}
 
-  // Read display name from package.json (out/main/index.js -> ../../package.json)
-  const packageJsonPath = path.join(__dirname, "..", "..", "package.json");
+/** Last session's bounds and maximised/full-screen state, with the bounds dropped if they'd be off every display. */
+async function restoredMainWindowState(): Promise<{ bounds: Rect | null; maximized: boolean; fullScreen: boolean }> {
+  try {
+    const saved = await windowStateStorage.load();
+    if (!saved) return { bounds: null, maximized: false, fullScreen: false };
+    const display = screen.getDisplayMatching(saved.bounds);
+    const bounds = fitToWorkArea(saved.bounds, display.workArea, MAIN_WINDOW_MIN_SIZE);
+    if (!bounds) logger.info("main", "Saved window position is off-screen; opening centred");
+    return { bounds, maximized: saved.maximized, fullScreen: saved.fullScreen };
+  } catch (error) {
+    logger.warn("main", "Couldn't restore the window's size and position", error);
+    return { bounds: null, maximized: false, fullScreen: false };
+  }
+}
 
+async function buildMainWindow(): Promise<BrowserWindow> {
+  const restored = await restoredMainWindowState();
   // 720px used to be the floor, but the Quick Connect bar's fixed-width
   // fields (protocol/port/username/password/Connect) don't fit next to the
   // sidebar below that — the Connect button would get clipped with no
   // scrollbar to reach it. 900px is the smallest width that keeps everything
   // visible at the sidebar's minimum width.
-  const minWindowWidth = 900;
-  const minWindowHeight = 520;
-  const windowWidth = 1200;
-  const windowHeight = 800;
-  let windowTitle = "Nexus";
-
-  try {
-    if (fs.existsSync(packageJsonPath)) {
-      const packageJson = JSON.parse(await fs.promises.readFile(packageJsonPath, "utf-8"));
-      windowTitle = packageJson.productName || windowTitle;
-    }
-  } catch {
-    // Use defaults
-  }
-
-  mainWindow = new BrowserWindow({
-    width: windowWidth,
-    height: windowHeight,
-    minWidth: minWindowWidth,
-    minHeight: minWindowHeight,
-    title: windowTitle,
+  const win = new BrowserWindow({
+    // Without saved (and visible) bounds, Electron centres the default size.
+    ...(restored.bounds ?? { width: 1200, height: 800 }),
+    minWidth: MAIN_WINDOW_MIN_SIZE.width,
+    minHeight: MAIN_WINDOW_MIN_SIZE.height,
+    title: app.name || "Nexus",
     show: false, // Don't show until ready-to-show (prevents flickering)
     // The renderer CSS (main-window.html's translucent --background, the
     // `.drag-region`/`data-toolbar` traffic-light-aware layout) expects a
@@ -102,75 +153,119 @@ async function createMainWindow() {
       sandbox: true, // preload only uses contextBridge/ipcRenderer/webUtils — no Node built-ins needed
     },
   });
+  mainWindow = win;
+  lastDockProgress = -1; // a new window has no progress bar yet
 
-  mainWindow.once("ready-to-show", () => {
-    mainWindow?.show();
+  win.once("ready-to-show", () => {
+    if (win.isDestroyed()) return;
+    if (restored.fullScreen) win.setFullScreen(true);
+    else if (restored.maximized) win.maximize();
+    win.show();
+  });
+  trackWindowState(win, windowStateStorage);
+  win.on("closed", () => {
+    if (mainWindow === win) mainWindow = null;
   });
 
   const url = await getWindowUrl("main-window.html");
   logger.info("main", "Resolved main window URL", { url });
-  await mainWindow.loadURL(url);
+  await win.loadURL(url);
+  return win;
+}
+
+/** Brings the main window forward, recreating it if it was closed (Dock click, second launch). */
+async function showMainWindow(): Promise<BrowserWindow> {
+  const win = await createMainWindow();
+  if (!win.isDestroyed()) {
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  }
+  return win;
 }
 
 // ── Application menu ──────────────────────────────────────────────────
+/** The BrowserWindow behind a menu click's window argument, if it's still open. */
+function asBrowserWindow(win: BaseWindow | undefined): BrowserWindow | null {
+  return win instanceof BrowserWindow && !win.isDestroyed() ? win : null;
+}
+
+/** Sends a menu action to the main window, opening it first if it was closed. */
+function sendToMainWindow(action: string): void {
+  const existing = getMainWindow();
+  if (existing) {
+    existing.webContents.send(IPC.menu.action, action);
+    return;
+  }
+  // A recreated window only listens once its renderer has mounted; if this
+  // arrives before that, the action just ends up opening the window.
+  void showMainWindow()
+    .then((win) => {
+      if (!win.isDestroyed()) win.webContents.send(IPC.menu.action, action);
+    })
+    .catch((error) => logger.error("main", "Failed to reopen the main window", error));
+}
+
 /** Builds the menu with the user's shortcuts (Settings › Keyboard Shortcuts); "" leaves an item without one. */
 function setupApplicationMenu(shortcuts: Shortcuts): void {
-  const key = (accelerator: string) => (accelerator ? { accelerator } : {});
-  const send = (action: string) => () => mainWindow?.webContents.send("menu:action", action);
-  const template: MenuItemConstructorOptions[] = [
+  const template = buildMenuTemplate(
+    shortcuts,
+    { isPackaged: app.isPackaged },
     {
-      label: "App",
-      submenu: [
-        { role: "about" },
-        { type: "separator" },
-        {
-          label: "Settings…",
-          ...key(shortcuts.settings),
-          click: async () => await openSettingsWindow(),
-        },
-        { type: "separator" },
-        { role: "services" },
-        { type: "separator" },
-        { role: "hide" },
-        { role: "hideOthers" },
-        { role: "unhide" },
-        { type: "separator" },
-        { role: "quit" },
-      ],
+      openSettings: () => void openSettingsWindow(),
+      sendToMain: sendToMainWindow,
+      sendToWindow: (action, win) => {
+        const target = asBrowserWindow(win);
+        if (target) target.webContents.send(IPC.menu.action, action);
+        else sendToMainWindow(action);
+      },
+      closeTab: (win) => {
+        const target = asBrowserWindow(win);
+        if (!target) return;
+        // ⌘W closes a tab in the main window, and closes any other window
+        // outright (Settings, a popped-out session) — those have no tabs.
+        if (target === getMainWindow()) target.webContents.send(IPC.menu.action, MENU_ACTIONS.closeTab);
+        else target.close();
+      },
+      closeWindow: (win) => asBrowserWindow(win)?.close(),
+      openExternal: (url) => void shell.openExternal(url),
     },
-    {
-      label: "File",
-      submenu: [
-        { label: "New Connection", ...key(shortcuts.newSession), click: send("new-connection") },
-        { label: "New Local Shell", ...key(shortcuts.newLocalShell), click: send("new-local-shell") },
-        { type: "separator" },
-        { label: "Split Right", ...key(shortcuts.splitRight), click: send("split-right") },
-        { label: "Split Down", ...key(shortcuts.splitDown), click: send("split-down") },
-        { type: "separator" },
-        { label: "Close Tab", ...key(shortcuts.closeTab), click: send("close-tab") },
-        { type: "separator" },
-        { role: "close" },
-      ],
-    },
-    { role: "editMenu" },
-    { role: "viewMenu" },
-    { role: "windowMenu" },
-  ];
+  );
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
-  logger.info("main", "Application menu configured with Settings");
+  logger.info("main", "Application menu configured");
+}
+
+// ── Navigation guards ─────────────────────────────────────────────────
+// Every window has the preload bridge, so none may ever show anything but
+// the app's own pages: no popups (links go to the browser instead), no
+// navigating away (a dropped .html file or link would otherwise load with
+// full nexusAPI access), and no <webview>.
+function registerNavigationGuards(): void {
+  app.on("web-contents-created", (_event, contents) => {
+    contents.setWindowOpenHandler(({ url }) => {
+      if (isExternalLinkAllowed(url)) void shell.openExternal(url);
+      else logger.warn("main", "Blocked window.open", { url });
+      return { action: "deny" };
+    });
+    const guard = (event: { preventDefault(): void; url: string }) => {
+      if (isOwnAppUrl(event.url)) return;
+      event.preventDefault();
+      logger.warn("main", "Blocked navigation away from the app", { url: event.url });
+    };
+    contents.on("will-navigate", guard);
+    contents.on("will-redirect", guard);
+    contents.on("will-attach-webview", (event) => {
+      event.preventDefault();
+      logger.warn("main", "Blocked <webview>");
+    });
+  });
 }
 
 // ── Native bridge handlers ──────────────────────────────────────────────
-// Electron has no built-in "safe defaults" bridge for dialog/shell/nativeTheme/
-// Menu, so we wire exactly what renderer/preload.ts actually calls.
-interface PopupMenuItem {
-  label?: string;
-  commandId?: number;
-  type?: "separator";
-}
-interface PopupMenuOptions {
-  items: PopupMenuItem[];
-}
+// Electron has no built-in "safe defaults" bridge for dialog/nativeTheme/Menu,
+// so we wire exactly what renderer/preload.ts exposes — nothing else. (The
+// renderer used to be able to replace the whole application menu, show
+// arbitrary message boxes and beep; it can now only pop up context menus.)
 interface PopupMenuResult {
   commandId: number | null;
 }
@@ -178,32 +273,28 @@ interface PopupMenuResult {
 function registerNativeBridgeHandlers(): void {
   ipcMain.handle("dialog:showOpenDialog", (_e, options) => dialog.showOpenDialog(options ?? {}));
   ipcMain.handle("dialog:showSaveDialog", (_e, options) => dialog.showSaveDialog(options ?? {}));
-  ipcMain.handle("dialog:showMessageBox", (_e, options) => dialog.showMessageBox(options));
-  ipcMain.handle("dialog:showErrorBox", (_e, title: string, content: string) => {
-    dialog.showErrorBox(title, content);
-  });
-
-  ipcMain.handle("shell:beep", () => {
-    shell.beep();
-  });
 
   ipcMain.handle("nativeTheme:getInfo", () => ({
     shouldUseDarkColors: nativeTheme.shouldUseDarkColors,
     themeSource: nativeTheme.themeSource,
   }));
-  ipcMain.handle("nativeTheme:setThemeSource", async (_e, source: ThemeSource) => {
+  ipcMain.handle("nativeTheme:setThemeSource", async (_e, source: unknown) => {
+    if (source !== "system" && source !== "light" && source !== "dark") {
+      throw new Error("nativeTheme:setThemeSource: invalid source");
+    }
     nativeTheme.themeSource = source;
     await appSettingsStore.setThemeSource(source);
     return true;
   });
-  ipcMain.handle("nativeTheme:getShouldUseDarkColors", () => nativeTheme.shouldUseDarkColors);
-  ipcMain.handle("nativeTheme:getThemeSource", () => nativeTheme.themeSource);
 
   // Real Electron's Menu.popup() supports click callbacks directly, but the
   // renderer (file-pane.tsx) still speaks the commandId-dispatch shape it was
   // built against — this handler bridges the two rather than requiring a
-  // renderer-side rewrite.
-  ipcMain.handle("Menu:popup", (event, options: PopupMenuOptions): Promise<PopupMenuResult> => {
+  // renderer-side rewrite. Only labels, separators and command ids get
+  // through: no roles, accelerators or submenus from the renderer.
+  ipcMain.handle("Menu:popup", (event, options: unknown): Promise<PopupMenuResult> => {
+    const rawItems = typeof options === "object" && options !== null ? (options as { items?: unknown }).items : null;
+    const items = Array.isArray(rawItems) ? (rawItems as unknown[]) : [];
     return new Promise((resolve) => {
       let settled = false;
       const settle = (result: PopupMenuResult) => {
@@ -211,11 +302,13 @@ function registerNativeBridgeHandlers(): void {
         settled = true;
         resolve(result);
       };
-      const template: MenuItemConstructorOptions[] = (options.items ?? []).map((item) => {
+      const template: MenuItemConstructorOptions[] = items.map((raw) => {
+        const item = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
         if (item.type === "separator") return { type: "separator" };
+        const commandId = typeof item.commandId === "number" ? item.commandId : null;
         return {
-          label: item.label,
-          click: () => settle({ commandId: item.commandId ?? null }),
+          label: typeof item.label === "string" ? item.label : "",
+          click: () => settle({ commandId }),
         };
       });
       const menu = Menu.buildFromTemplate(template);
@@ -223,78 +316,135 @@ function registerNativeBridgeHandlers(): void {
       menu.popup({ window: win, callback: () => settle({ commandId: null }) });
     });
   });
-
-  ipcMain.handle("Menu:setApplicationMenu", (_e, template: MenuItemConstructorOptions[] | null) => {
-    Menu.setApplicationMenu(template ? Menu.buildFromTemplate(template) : null);
-  });
 }
 
 // ── Dock transfer progress (macOS only — app.dock is undefined elsewhere) ──
-const DOCK_UPDATE_INTERVAL_MS = 500;
-
+/** Driven by transferManager.onChange; only touches the Dock and the window when something changed. */
 function updateDockTransferProgress(): void {
   const { count, progress } = transferManager.getActiveSummary();
-  app.dock?.setBadge(count > 0 ? String(count) : "");
-  mainWindow?.setProgressBar(count > 0 ? progress : -1);
+  const badge = count > 0 ? String(count) : "";
+  if (badge !== lastDockBadge) {
+    app.dock?.setBadge(badge);
+    lastDockBadge = badge;
+  }
+  // Whole-percent steps are as fine as the Dock can show anyway.
+  const bar = count > 0 ? Math.round(progress * 100) / 100 : -1;
+  const win = getMainWindow();
+  if (win && bar !== lastDockProgress) {
+    win.setProgressBar(bar);
+    lastDockProgress = bar;
+  }
 }
 
 // ── Lifecycle events ──────────────────────────────────────────────────
-app.on("window-all-closed", () => {
-  // On macOS, apps typically don't quit when all windows are closed.
-});
+function registerLifecycleHandlers(): void {
+  app.on("window-all-closed", () => {
+    // On macOS, apps typically don't quit when all windows are closed.
+  });
 
-app.on("activate", () => {
-  if (BrowserWindow.getAllWindows().length === 0) {
-    void createMainWindow();
-  } else {
-    mainWindow?.show();
+  // Dock icon click: bring back the main window even if another window
+  // (Settings, a popped-out session) is still open.
+  app.on("activate", () => {
+    if (!app.isReady()) return;
+    void showMainWindow().catch((error) => logger.error("main", "Failed to show the main window", error));
+  });
+
+  // Quitting is held once: confirm if anything would be lost, close
+  // everything (bounded by a timeout), then quit for real.
+  app.on("before-quit", (event) => {
+    if (quitState === "done") return;
+    event.preventDefault();
+    if (quitState === "running") void quitGracefully();
+  });
+}
+
+async function quitGracefully(): Promise<void> {
+  quitState = "confirming";
+  let confirmed = true;
+  try {
+    confirmed = await confirmQuit();
+  } catch (error) {
+    logger.error("main", "Quit confirmation failed; quitting anyway", error);
   }
-});
+  if (!confirmed) {
+    quitState = "running";
+    return;
+  }
+  quitState = "cleaning";
+  logger.info("main", "Quitting, closing connections...");
+  const result = await settleWithin(cleanUpForQuit(), QUIT_CLEANUP_TIMEOUT_MS);
+  if (result === "timeout") logger.warn("main", "Cleanup didn't finish in time; quitting anyway");
+  quitState = "done";
+  app.quit();
+}
 
-app.on("before-quit", () => {
-  logger.info("main", "App before-quit, cleaning up connections...");
+/** Asks before quitting with live sessions or running transfers (Settings › Sessions can turn this off). */
+async function confirmQuit(): Promise<boolean> {
+  const prefs = await appSettingsStore.getPreferences();
+  if (!prefs.sessions.confirmBeforeQuit) return true;
+  const warning = quitWarning(sessionManager.list().length, transferManager.getActiveSummary().count);
+  if (!warning) return true;
+
+  const options: MessageBoxOptions = {
+    type: "warning",
+    message: "Quit Nexus?",
+    detail: `${warning} Quitting closes them.`,
+    buttons: ["Cancel", "Quit"],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+    checkboxLabel: "Don't ask again",
+    checkboxChecked: false,
+  };
+  const { response, checkboxChecked } = await dialog.showMessageBox(options);
+  if (response !== 1) return false;
+  if (checkboxChecked) {
+    const next = await appSettingsStore.updatePreferences({ sessions: { confirmBeforeQuit: false } });
+    emitToRenderer(IPC.preferences.changed, next);
+  }
+  return true;
+}
+
+async function cleanUpForQuit(): Promise<void> {
+  stopDockUpdates?.();
+  authPrompts.cancelAll();
   transferManager.cancelAll();
   editManager.closeAll();
+  cleanupDragDownloads();
   terminalService.closeAll();
   scanService.cancelAll();
   homebrewService.cancelAll();
-  void serverManager.stopAll();
-  void portForwardManager.closeAll();
-  void sessionManager.closeAll();
-});
+  await Promise.allSettled([
+    serverManager.stopAll(),
+    // Forwards first: remote ones need the SSH connection to cancel cleanly.
+    portForwardManager.closeAll().finally(() => sessionManager.closeAll()),
+  ]);
+  // Batched stores (activity log, recent folders) hold up to 250 ms of writes. A synchronous
+  // will-quit hook in data-store.ts is the backstop if this is cut short by the timeout.
+  await flushAllDataStores();
+}
 
 // ── Auto-update ───────────────────────────────────────────────────────
-// Requires the "publish" block in package.json's "build" config to point at
-// a real repo (currently placeholders) and a GH_TOKEN at publish time.
 // Harmless no-op in dev / unpackaged builds — checkForUpdatesAndNotify()
 // itself no-ops when app.isPackaged is false, but we still guard broadly so
-// a network hiccup or missing publish config never blocks startup.
-function checkForUpdates(): void {
+// a network hiccup or missing publish config never blocks startup. Loaded
+// only here, so startup doesn't pay for electron-updater.
+async function checkForUpdates(): Promise<void> {
   if (!app.isPackaged) {
     logger.debug("update", "Skipping update check — running unpackaged (dev build)");
     return;
   }
-  autoUpdater.checkForUpdatesAndNotify().catch((error) => {
-    logger.warn("update", "Update check failed (non-fatal)", error);
-  });
-}
-
-// ── App ready ─────────────────────────────────────────────────────────
-app.whenReady().then(async () => {
-  // Before any window opens, or menus and the first frame use the macOS appearance instead.
-  nativeTheme.themeSource = await appSettingsStore.getThemeSource();
-  setupApplicationMenu((await appSettingsStore.getPreferences()).shortcuts);
-  appSettingsStore.onPreferencesChanged((prefs) => setupApplicationMenu(prefs.shortcuts));
-  registerDragDownloadProtocol();
   try {
-    await createMainWindow();
+    // electron-updater ships as CommonJS with no real named exports — under
+    // Node ESM ("type": "module" in package.json) it must be imported via its
+    // default export and destructured, not `import { autoUpdater } from ...`.
+    const { default: electronUpdaterPkg } = await import("electron-updater");
+    const { autoUpdater } = electronUpdaterPkg;
+    await autoUpdater.checkForUpdatesAndNotify();
   } catch (error) {
-    logger.error("main", "Failed to create main window", error);
+    logger.warn("update", "Update check failed (non-fatal)", error);
   }
-  checkForUpdates();
-  setInterval(updateDockTransferProgress, DOCK_UPDATE_INTERVAL_MS);
-  void connectionSyncService.init();
-});
+}
 
 function registerDragDownloadProtocol(): void {
   protocol.handle("nexus-drag", async (request) => {
@@ -309,4 +459,18 @@ function registerDragDownloadProtocol(): void {
       return new Response("Download failed", { status: 500 });
     }
   });
+}
+
+// ── Single instance ───────────────────────────────────────────────────
+// A second copy would fight over the same userData files (connections,
+// known hosts, settings), so it hands over to the running one and exits.
+// Last in the file so every declaration above is initialised first.
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (!app.isReady()) return;
+    void showMainWindow().catch((error) => logger.error("main", "Failed to show the main window", error));
+  });
+  start();
 }

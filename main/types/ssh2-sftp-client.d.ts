@@ -4,7 +4,7 @@
  */
 declare module "ssh2-sftp-client" {
   import type { Readable } from "stream";
-  import type { Client as SSH2Client, ConnectConfig } from "ssh2";
+  import type { Client as SSH2Client, ConnectConfig, SFTPWrapper } from "ssh2";
 
   export interface FileInfo {
     /** "d" = directory, "-" = file, "l" = symlink */
@@ -33,6 +33,8 @@ declare module "ssh2-sftp-client" {
     constructor(name?: string);
     /** Underlying ssh2 client — used to open an interactive shell channel. */
     client: SSH2Client;
+    /** The SFTP channel opened by getSftpChannel()/connect(), once open. */
+    sftp?: SFTPWrapper;
     connect(config: ConnectConfig): Promise<unknown>;
     /** First half of connect(): the SSH connection and sign-in, without opening the SFTP subsystem. */
     getConnection(config: ConnectConfig): Promise<unknown>;

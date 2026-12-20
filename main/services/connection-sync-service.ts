@@ -34,6 +34,8 @@ import * as path from "path";
 
 import { logger } from "../logger.js";
 
+import { writeFileAtomic } from "./atomic-write.js";
+import { isAuthType } from "./connection-input.js";
 import { connectionStore } from "./connection-store.js";
 import { credentialVault } from "./credential-vault.js";
 import {
@@ -207,7 +209,8 @@ async function portableToProfile(portable: PortableProfile): Promise<ConnectionP
         host: portable.jumpHost.host,
         port: portable.jumpHost.port,
         username: portable.jumpHost.username,
-        authType: portable.jumpHost.authType,
+        // A record synced from a newer build may carry a sign-in type this one doesn't know.
+        authType: isAuthType(portable.jumpHost.authType) ? portable.jumpHost.authType : "password",
         privateKeyPath: portable.jumpHost.privateKeyPath ?? null,
         secret: portable.jumpHost.secret ? await credentialVault.encrypt(portable.jumpHost.secret) : null,
       }
@@ -220,7 +223,7 @@ async function portableToProfile(portable: PortableProfile): Promise<ConnectionP
     host: portable.host ?? "",
     port: portable.port ?? 22,
     username: portable.username ?? "",
-    authType: portable.authType ?? "password",
+    authType: isAuthType(portable.authType) ? portable.authType : "password",
     privateKeyPath: portable.privateKeyPath ?? null,
     folderId: portable.folderId ?? null,
     tags: portable.tags ?? [],
@@ -351,6 +354,11 @@ export class ConnectionSyncService {
     emitToRenderer(IPC.connectionSync.statusChanged, this.toStatus(state));
   }
 
+  /**
+   * Runs one sync cycle. Never rejects: timers and the folder watcher call it
+   * with `void`, so any failure is recorded as lastError and shown via the
+   * status event instead of becoming an unhandled rejection.
+   */
   private async runCycle(): Promise<void> {
     if (this.syncing) {
       this.rerunRequested = true;
@@ -360,13 +368,26 @@ export class ConnectionSyncService {
     try {
       await this.emitStatus();
       await this.doSync();
+    } catch (err) {
+      logger.error("connection-sync-service", "Sync cycle failed", err);
+      await this.recordError(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       this.syncing = false;
-      await this.emitStatus();
+      await this.emitStatus().catch((err) => logger.warn("connection-sync-service", "Couldn't emit sync status", err));
       if (this.rerunRequested) {
         this.rerunRequested = false;
         void this.runCycle();
       }
+    }
+  }
+
+  private async recordError(message: string): Promise<void> {
+    try {
+      const state = await this.store.load();
+      state.lastError = message;
+      await this.store.save(state);
+    } catch (err) {
+      logger.error("connection-sync-service", "Couldn't record the sync error", err);
     }
   }
 
@@ -395,6 +416,23 @@ export class ConnectionSyncService {
         err instanceof Error && err.message === "WRONG_PASSPHRASE"
           ? "Incorrect sync passphrase — could not decrypt the shared file"
           : "Could not read the sync folder — check it still exists and is writable";
+      await this.store.save(state);
+      return;
+    }
+
+    // connections.json was unreadable at launch and the store started empty
+    // (data-store.ts kept the bad file aside). Read as-is, every profile in
+    // the baseline would look deleted and the deletions would spread to every
+    // other device. Skip, and forget the baseline so no later cycle (after a
+    // restart, when the store no longer reports the recovery) can turn that
+    // emptiness into deletions either: with no baseline the next cycle only
+    // adds and updates, which brings the other devices' profiles back.
+    if (await connectionStore.wasRecoveredFromCorruption()) {
+      state.baselineProfiles = {};
+      state.baselineFolders = {};
+      state.lastError =
+        "Your saved connections file was damaged and has been set aside, so sync is paused to avoid deleting " +
+        "connections on your other devices. Restart Nexus to sync again (it will restore them from the shared file).";
       await this.store.save(state);
       return;
     }
@@ -565,7 +603,7 @@ export class ConnectionSyncService {
     }
     if (!isSyncEnvelope(envelope)) throw new Error("Not a valid Nexus sync file");
 
-    const key = deriveExportKey(passphrase, envelope.kdf);
+    const key = await deriveExportKey(passphrase, envelope.kdf);
     let json: string;
     try {
       json = decryptSecret(envelope.payload, key);
@@ -576,13 +614,14 @@ export class ConnectionSyncService {
   }
 
   private async writeEnvelope(filePath: string, passphrase: string, kdf: KdfParams, payload: SyncPayload): Promise<void> {
-    const key = deriveExportKey(passphrase, kdf);
+    const key = await deriveExportKey(passphrase, kdf);
     const envelope: SyncEnvelope = {
       version: 1,
       kdf,
       payload: encryptSecret(JSON.stringify(payload), key),
     };
-    await fs.writeFile(filePath, JSON.stringify(envelope, null, 2), "utf-8");
+    // Temp file + rename: another device (or a crash) never sees a half-written sync file.
+    await writeFileAtomic(filePath, JSON.stringify(envelope, null, 2), { mode: 0o644 });
   }
 }
 

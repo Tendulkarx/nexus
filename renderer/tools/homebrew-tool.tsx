@@ -7,7 +7,7 @@ import * as React from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCwIcon, SearchIcon } from "lucide-react";
 import { cn } from "@renderer/lib/cn";
-import { AlertDialog, Badge, Button, Input } from "@renderer/lib/ui";
+import { AlertDialog, Badge, Button, Checkbox, Input, Label, SegmentedControl } from "@renderer/lib/ui";
 import { ipc } from "@renderer/lib/ipc";
 import type { BrewAction, BrewKind, BrewPackage } from "@shared/ipc-contract";
 import { ToolLayout, ResultsTable, EmptyResults } from "./tool-layout";
@@ -135,20 +135,11 @@ export function HomebrewTool() {
     );
   }
 
-  const tab = (id: View, label: string, count?: number) => (
-    <button
-      type="button"
-      role="tab"
-      aria-selected={view === id}
-      onClick={() => setView(id)}
-      className={cn(
-        "h-7 px-3 rounded-[6px] text-xs transition-colors",
-        view === id ? "bg-[var(--bg)] text-primary shadow-sm" : "text-secondary hover:text-primary",
-      )}
-    >
+  const withCount = (label: string, count?: number) => (
+    <>
       {label}
-      {count !== undefined && <span className="ml-1 text-tertiary">{count}</span>}
-    </button>
+      {count !== undefined && <span className="text-tertiary">{count}</span>}
+    </>
   );
 
   return (
@@ -172,11 +163,19 @@ export function HomebrewTool() {
               {searching ? "Searching…" : "Search"}
             </Button>
           </form>
-          <div role="tablist" aria-label="Packages" className="flex rounded-medium bg-control-subtle p-0.5">
-            {tab("installed", "Installed", installed.data ? all.filter((p) => !p.dependency).length : undefined)}
-            {tab("outdated", "Updates", installed.data ? outdated.length : undefined)}
-            {tab("search", "Search results", results?.length)}
-          </div>
+          <SegmentedControl
+            aria-label="Packages"
+            value={view}
+            onValueChange={setView}
+            options={[
+              {
+                value: "installed",
+                label: withCount("Installed", installed.data ? all.filter((p) => !p.dependency).length : undefined),
+              },
+              { value: "outdated", label: withCount("Updates", installed.data ? outdated.length : undefined) },
+              { value: "search", label: withCount("Search results", results?.length) },
+            ]}
+          />
           <Button
             variant="transparent"
             iconOnly
@@ -196,18 +195,14 @@ export function HomebrewTool() {
             </Button>
           )}
           {view === "installed" && (
-            <label className="flex items-center gap-1.5 text-xs text-secondary">
-              <input
-                type="checkbox"
-                checked={showDependencies}
-                onChange={(e) => setShowDependencies(e.target.checked)}
-              />
+            <Label className="cursor-pointer text-xs">
+              <Checkbox checked={showDependencies} onCheckedChange={(v) => setShowDependencies(v === true)} />
               Show dependencies
-            </label>
+            </Label>
           )}
         </>
       }
-      status={error ? <span className="text-support-red">{error}</span> : undefined}
+      status={error ? <span className="text-destructive select-text">{error}</span> : undefined}
     >
       <div className="flex h-full flex-col">
         <div className="flex-1 min-h-0 overflow-auto">
@@ -319,8 +314,7 @@ export function HomebrewTool() {
             <pre
               ref={logRef}
               aria-label="brew output"
-              className="h-44 overflow-auto px-5 pb-2 font-mono text-[11px] leading-4 whitespace-pre-wrap"
-              style={{ color: "#f8f8f2" }}
+              className="h-44 overflow-auto px-5 pb-2 font-mono text-[11px] leading-4 whitespace-pre-wrap text-primary"
             >
               {job.log || "Waiting for brew…"}
             </pre>

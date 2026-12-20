@@ -6,11 +6,19 @@ import { describe, it, expect, vi } from "vitest";
 // boundaries so this file can load without a real Electron runtime.
 vi.mock("./ipc-emitter.js", () => ({ emitToRenderer: vi.fn() }));
 vi.mock("./session-manager.js", () => ({ sessionManager: { get: vi.fn() } }));
-vi.mock("./transfer-manager.js", () => ({ transferManager: { startTracked: vi.fn() } }));
+vi.mock("./transfer-manager.js", () => ({ transferManager: { startTracked: vi.fn(), cancel: vi.fn() } }));
 vi.mock("./activity-log.js", () => ({ activityLog: { record: vi.fn().mockResolvedValue(undefined) } }));
 vi.mock("./notification-service.js", () => ({ notify: vi.fn() }));
 
-import { computeSyncPlan, isDiffEligible, type SyncFileEntry } from "./sync-manager.js";
+import { sessionManager } from "./session-manager.js";
+import {
+  computeSyncPlan,
+  isDiffEligible,
+  SyncManager,
+  validatePlanEntry,
+  type SyncFileEntry,
+} from "./sync-manager.js";
+import { transferManager } from "./transfer-manager.js";
 
 function file(relPath: string, size: number, mtime: number): SyncFileEntry {
   return { relPath, size, mtime };
@@ -207,5 +215,138 @@ describe("isDiffEligible", () => {
 
   it("rejects a file that doesn't look like text by name, regardless of size", () => {
     expect(isDiffEligible("photo.png", 10)).toBe(false);
+  });
+});
+
+describe("validatePlanEntry (plans come back from the renderer)", () => {
+  it("accepts a normal entry", () => {
+    expect(validatePlanEntry({ relPath: "a/b.txt", action: "upload", size: 3, detail: "x", canDiff: false })).toEqual({
+      relPath: "a/b.txt",
+      action: "upload",
+      size: 3,
+      detail: "x",
+      canDiff: false,
+    });
+  });
+
+  it.each(["../x", "a/../../x", "/etc/passwd", "a\\..\\b", "a\0b", ""])("rejects the path %j", (relPath) => {
+    expect(() => validatePlanEntry({ relPath, action: "download", size: 1, detail: "", canDiff: false })).toThrow();
+  });
+
+  it("rejects an unknown action", () => {
+    expect(() => validatePlanEntry({ relPath: "a", action: "format-disk" })).toThrow(/action/);
+  });
+});
+
+describe("SyncManager", () => {
+  const session = {
+    info: { sessionId: "s1", protocol: "sftp" },
+    mkdir: vi.fn().mockResolvedValue(undefined),
+    delete: vi.fn().mockResolvedValue(undefined),
+    list: vi.fn(),
+  };
+
+  function setupTransfers() {
+    const pending: { id: string; resolve: (r: { ok: boolean; canceled?: boolean; message?: string }) => void }[] = [];
+    let n = 0;
+    vi.mocked(transferManager.startTracked).mockReset().mockImplementation(() => {
+      const id = `t${++n}`;
+      let resolve!: (r: { ok: boolean; canceled?: boolean; message?: string }) => void;
+      const done = new Promise<{ ok: boolean; canceled?: boolean; message?: string }>((r) => (resolve = r));
+      pending.push({ id, resolve });
+      return { transferId: id, done };
+    });
+    vi.mocked(transferManager.cancel).mockReset().mockImplementation((id: string) => {
+      pending.find((p) => p.id === id)?.resolve({ ok: false, canceled: true, message: "Transfer canceled" });
+    });
+    vi.mocked(sessionManager.get).mockReturnValue(session as never);
+    return pending;
+  }
+
+  const entry = (relPath: string, action: "upload" | "download" | "delete-remote" = "upload") => ({
+    relPath,
+    action,
+    size: 1,
+    detail: "",
+    canDiff: false,
+  });
+
+  it("runs at most 3 entries at once and creates each remote folder only once", async () => {
+    const pending = setupTransfers();
+    session.mkdir.mockClear();
+    const manager = new SyncManager();
+    const run = manager.execute({
+      sessionId: "s1",
+      localRoot: "/l",
+      remoteRoot: "/r",
+      entries: [entry("d/1"), entry("d/2"), entry("d/3"), entry("d/4")],
+    });
+    await vi.waitFor(() => expect(pending).toHaveLength(3));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(pending).toHaveLength(3);
+    pending[0]!.resolve({ ok: true });
+    await vi.waitFor(() => expect(pending).toHaveLength(4));
+    for (const p of pending.slice(1)) p.resolve({ ok: true });
+    expect(await run).toEqual({ completed: 4, total: 4, failed: [] });
+    expect(session.mkdir).toHaveBeenCalledTimes(1);
+    expect(session.mkdir).toHaveBeenCalledWith("/r/d");
+  });
+
+  it("refuses an entry that would escape the roots, without touching anything", async () => {
+    setupTransfers();
+    session.delete.mockClear();
+    const result = await new SyncManager().execute({
+      sessionId: "s1",
+      localRoot: "/l",
+      remoteRoot: "/r",
+      entries: [entry("../../etc/passwd", "delete-remote")],
+    });
+    expect(result.failed).toHaveLength(1);
+    expect(session.delete).not.toHaveBeenCalled();
+    expect(transferManager.startTracked).not.toHaveBeenCalled();
+  });
+
+  it("sync:cancel stops scheduling and cancels in-flight transfers", async () => {
+    const pending = setupTransfers();
+    const manager = new SyncManager();
+    const run = manager.execute({
+      sessionId: "s1",
+      localRoot: "/l",
+      remoteRoot: "/r",
+      syncId: "sync-1",
+      entries: [entry("a"), entry("b"), entry("c"), entry("d"), entry("e")],
+    });
+    await vi.waitFor(() => expect(pending).toHaveLength(3));
+    manager.cancel("sync-1");
+    const result = await run;
+    expect(result.canceled).toBe(true);
+    expect(result.completed).toBe(0);
+    expect(result.failed).toEqual([]);
+    expect(transferManager.cancel).toHaveBeenCalledTimes(3);
+    expect(transferManager.startTracked).toHaveBeenCalledTimes(3);
+  });
+
+  it("plan() ignores remote entries whose names would escape the sync root", async () => {
+    setupTransfers();
+    session.list.mockImplementation(async (dir: string) => ({
+      path: dir,
+      entries:
+        dir === "/r"
+          ? [
+              { name: "../../.ssh/authorized_keys", path: "", isDir: false, size: 1, mtime: 0 },
+              { name: "ok.txt", path: "", isDir: false, size: 1, mtime: 0 },
+            ]
+          : [],
+    }));
+    const os = await import("os");
+    const fsp = await import("fs/promises");
+    const pathMod = await import("path");
+    const localRoot = await fsp.mkdtemp(pathMod.join(os.tmpdir(), "nexus-sync-"));
+    try {
+      const plan = await new SyncManager().plan({ sessionId: "s1", localRoot, remoteRoot: "/r", mode: "download", deleteOrphans: false });
+      expect(plan.entries.map((e) => e.relPath)).toEqual(["ok.txt"]);
+    } finally {
+      await fsp.rm(localRoot, { recursive: true, force: true });
+    }
   });
 });

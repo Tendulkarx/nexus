@@ -4,6 +4,7 @@
 
 import { registerActivityLogHandlers } from "./activity-log.js";
 import { appHandlers } from "./app.js";
+import { registerAuthHandlers } from "./auth.js";
 import { registerConnectionSyncHandlers } from "./connection-sync.js";
 import { registerConnectionHandlers } from "./connections.js";
 import { registerDisplayHandlers } from "./display.js";
@@ -49,16 +50,17 @@ export function registerHandlers(): void {
   // Opens sessionId's WorkspaceView in its own BrowserWindow (see
   // main/windows/session-window.ts) — the session itself stays owned by
   // session-manager.ts regardless of which window shows it.
-  ipcMain.handle("window:openSessionWindow", async (_event, payload: unknown) => {
+  ipcMain.handle("window:openSessionWindow", async (event, payload: unknown) => {
     const obj = asRecord(payload, "window:openSessionWindow");
     const sessionId = reqString(obj, "sessionId", "window:openSessionWindow");
-    await openSessionWindow(sessionId);
+    await openSessionWindow(sessionId, event.sender);
   });
 
   // Nexus feature handlers
   registerConnectionHandlers();
   registerConnectionSyncHandlers();
   registerSessionHandlers();
+  registerAuthHandlers();
   registerFilesystemHandlers();
   registerTransferHandlers();
   registerTerminalHandlers();

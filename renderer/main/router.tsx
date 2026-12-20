@@ -8,6 +8,7 @@ import { AppShell } from "./app-shell";
 import { RootView } from "./root-view";
 import { QueryClient } from "@tanstack/react-query";
 import { ErrorBoundaryView } from "@renderer/lib/ui";
+import { QUERY_DEFAULTS } from "@renderer/lib/query-defaults";
 
 const rootRoute = createRootRouteWithContext<{
   queryClient: QueryClient;
@@ -35,7 +36,7 @@ const homeRoute = createRoute({
 
 const routeTree = rootRoute.addChildren([homeRoute]);
 
-const queryClient = new QueryClient();
+const queryClient = new QueryClient({ defaultOptions: { queries: QUERY_DEFAULTS } });
 
 const router = createRouter({
   routeTree,

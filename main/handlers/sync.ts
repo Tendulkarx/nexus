@@ -5,7 +5,7 @@
  */
 import { ipcMain } from "electron";
 
-import { asRecord, reqBool, reqString } from "./validate.js";
+import { asRecord, optString, reqBool, reqString } from "./validate.js";
 import { syncManager } from "../services/sync-manager.js";
 
 import { IPC } from "../../renderer/shared/ipc-contract.js";
@@ -22,6 +22,7 @@ function reqSyncMode(obj: Record<string, unknown>, context: string): SyncMode {
 function reqPlanEntries(obj: Record<string, unknown>, context: string): SyncPlanEntry[] {
   const entries = obj.entries;
   if (!Array.isArray(entries)) throw new Error(`${context}: missing required array "entries"`);
+  // Each entry is validated (action, safe relative path) by SyncManager.execute before it runs.
   return entries as SyncPlanEntry[];
 }
 
@@ -44,7 +45,14 @@ export function registerSyncHandlers(): void {
       localRoot: reqString(obj, "localRoot", "sync:execute"),
       remoteRoot: reqString(obj, "remoteRoot", "sync:execute"),
       entries: reqPlanEntries(obj, "sync:execute"),
+      syncId: optString(obj, "syncId") || undefined,
     });
+  });
+
+  ipcMain.handle(IPC.sync.cancel, async (_e, payload: unknown) => {
+    const obj = asRecord(payload, "sync:cancel");
+    syncManager.cancel(reqString(obj, "syncId", "sync:cancel"));
+    return { ok: true as const };
   });
 
   ipcMain.handle(IPC.sync.diff, async (_e, payload: unknown) => {

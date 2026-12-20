@@ -6,6 +6,7 @@ import { ipc } from "./ipc";
 import { setSession } from "./sessions";
 import { addOpenSession } from "./open-sessions-store";
 import { toast } from "./ui";
+import { errorMessage } from "@shared/error-message";
 
 export async function openLocalShell(): Promise<void> {
   try {
@@ -13,6 +14,6 @@ export async function openLocalShell(): Promise<void> {
     setSession(info);
     addOpenSession(info.sessionId);
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : "Couldn't open a local shell");
+    toast.error(`Couldn't open a local shell: ${errorMessage(err)}`);
   }
 }

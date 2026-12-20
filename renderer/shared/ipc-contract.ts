@@ -21,7 +21,13 @@ import type { MacroStep } from "./macros";
  * speed in baud in `port`.
  */
 export type Protocol = "sftp" | "ftp" | "ftps" | "ssh" | "rdp" | "vnc" | "mosh" | "telnet" | "serial";
-export type AuthType = "password" | "key";
+/**
+ * "agent" signs in with the running SSH agent: $SSH_AUTH_SOCK, or the 1Password agent socket
+ * (~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock) when that exists. For every
+ * type, a keyboard-interactive challenge from the server (MFA/OTP codes) is answered by asking the
+ * user through auth:prompt; for "password" the saved password answers a lone "Password:" prompt.
+ */
+export type AuthType = "password" | "key" | "agent";
 
 /**
  * A bastion/jump host a connection tunnels through (ProxyJump-style): SshSession
@@ -381,6 +387,24 @@ export interface DisplayTrustDecisionRequest {
   sessionId: string;
   trusted: boolean;
 }
+// display:setVisible { sessionId, visible } → OkResult   (shows/hides the native view without touching the connection —
+//   hidden while a DOM overlay is open, the tab is out of view, or the pane shows its own status panel; ignored from a
+//   window that doesn't currently hold the view)
+// display:detach { sessionId } → OkResult   (the pane unmounted: takes the view out of the asking window, keeps the
+//   connection; ignored if another window holds the view. display:connect from any window re-attaches it there)
+// display:sendCtrlAltDel { sessionId } → OkResult   (sends Ctrl+Alt+Del to the remote desktop; ignored unless connected)
+// Note: display:disconnect ends the RDP connection but keeps the session (state "closed"), so display:connect can
+// reconnect it; session:disconnect still closes the whole session.
+export interface DisplaySetVisibleRequest {
+  sessionId: string;
+  visible: boolean;
+}
+export interface DisplayDetachRequest {
+  sessionId: string;
+}
+export interface DisplaySendCtrlAltDelRequest {
+  sessionId: string;
+}
 
 // ── Remote FS (invoke — all carry sessionId) ────────────────────────────────
 
@@ -591,6 +615,13 @@ export interface TransferItem {
 //   Emitted when a transfer is queued by something other than the renderer's
 //   own upload/download call (currently: sync execution) so the transfer
 //   queue panel can track it from the start like any other transfer.
+// event↓ transfer:active   { transferId }
+//   Main queues transfers (bounded concurrency per session), so upload/download
+//   resolve while the transfer may still be waiting. This fires when it leaves
+//   the queue and actually starts; status "queued" → "active".
+export interface TransferActiveEvent {
+  transferId: string;
+}
 export interface TransferProgressEvent {
   transferId: string;
   transferred: number;
@@ -603,6 +634,55 @@ export interface TransferDoneEvent {
 export interface TransferErrorEvent {
   transferId: string;
   message: string;
+}
+
+// transfer:checkConflicts { sessionId, direction, items: { source, target }[] } → TransferCheckConflictsResult
+//   Stats each target on the destination side (remote for "upload", local for
+//   "download") so the renderer can ask before overwriting. Only targets that
+//   already exist are returned. Read-only; nothing is transferred.
+export interface TransferConflictCheckItem {
+  source: string;
+  target: string;
+}
+export interface TransferCheckConflictsRequest {
+  sessionId: string;
+  direction: TransferDirection;
+  items: TransferConflictCheckItem[];
+}
+export interface TransferConflict {
+  target: string;
+  size: number;
+  /** epoch ms (0 when the server doesn't report it) */
+  mtime: number;
+  isDir: boolean;
+}
+export interface TransferCheckConflictsResult {
+  conflicts: TransferConflict[];
+}
+
+// transfer:uploadFolder   { sessionId, localPath, remotePath } → TransferFolderResult
+// transfer:downloadFolder { sessionId, remotePath, localPath } → TransferFolderResult
+//   Copies a whole folder: localPath/remotePath are the source folder and the
+//   destination folder itself (not its parent). Main walks the tree, creates
+//   the folders, and queues every file as a normal transfer, emitting
+//   transfer:queued (TransferItem) for each so the queue panel shows them, then
+//   the usual active/progress/done/error events. Resolves once everything is
+//   queued (not when it finishes). Entries that can't be copied (unsafe names,
+//   symlinks leading outside the folder, unreadable folders) are listed in
+//   `skipped` instead of failing the whole operation.
+export interface TransferFolderRequest {
+  sessionId: string;
+  localPath: string;
+  remotePath: string;
+}
+export interface TransferFolderSkipped {
+  path: string;
+  reason: string;
+}
+export interface TransferFolderResult {
+  groupId: string;
+  transferIds: string[];
+  skipped: TransferFolderSkipped[];
 }
 
 // ── Directory sync (invoke + events) ────────────────────────────────────────
@@ -664,11 +744,22 @@ export interface SyncExecuteRequest {
   remoteRoot: string;
   /** The plan entries the user confirmed — "conflict" entries are never executed. */
   entries: SyncPlanEntry[];
+  /** Chosen by the renderer so it can stop this run with sync:cancel. Optional. */
+  syncId?: string;
 }
 export interface SyncExecuteResult {
   completed: number;
   total: number;
   failed: Array<{ relPath: string; message: string }>;
+  /** True when sync:cancel stopped the run; entries never started count neither as completed nor failed. */
+  canceled?: boolean;
+}
+
+// sync:cancel { syncId } → OkResult
+//   Stops scheduling further entries of that sync:execute run and cancels its
+//   in-flight transfers. Unknown or finished ids are ignored.
+export interface SyncCancelRequest {
+  syncId: string;
 }
 
 // event↓ sync:progress { completed, total, relPath }
@@ -676,6 +767,8 @@ export interface SyncProgressEvent {
   completed: number;
   total: number;
   relPath: string;
+  /** The run's syncId, when sync:execute was given one. */
+  syncId?: string;
 }
 
 export interface SyncDiffRequest {
@@ -768,7 +861,8 @@ export interface AiSuggestResult {
  * "local" (-L): listen on srcHost:srcPort, forward each connection through the
  * session to dstHost:dstPort. "remote" (-R): ask the remote server to listen
  * on srcHost:srcPort and forward connections back to dstHost:dstPort. "dynamic"
- * (-D, SOCKS) is not implemented yet — the renderer does not offer it.
+ * (-D): a local SOCKS5 proxy on srcHost:srcPort (127.0.0.1 by default; no auth,
+ * CONNECT only) that opens each requested destination through the session.
  */
 export type PortForwardType = "local" | "remote" | "dynamic";
 export type PortForwardState = "starting" | "listening" | "error" | "stopped";
@@ -829,6 +923,8 @@ export interface SshConfigHost {
   /** Absolute path, tilde-expanded. */
   identityFile?: string;
   proxyJump?: string;
+  /** Sign-in to preselect: "agent" when IdentityAgent is set (or no IdentityFile and an agent is running), "key" with an IdentityFile, else "password". */
+  suggestedAuthType?: AuthType;
 }
 
 // sshConfig:list → SshConfigListResult
@@ -909,6 +1005,14 @@ export interface TerminalDataEvent {
 export interface TerminalExitEvent {
   terminalId: string;
   code: number | null;
+}
+// event↑ terminal:ack  { terminalId, bytes }
+//   Flow control: the renderer reports how many chunk characters xterm has
+//   finished parsing. Main pauses the channel above a high watermark of
+//   unacknowledged output and resumes once the renderer catches up.
+export interface TerminalAckEvent {
+  terminalId: string;
+  bytes: number;
 }
 
 // ── Tools: port scan, network scan, folder compare (invoke + events) ──────────
@@ -1196,6 +1300,13 @@ export interface VncClosedEvent {
   /** Set when the connection failed rather than being closed by either side. */
   error?: string;
 }
+// vnc:ack         { channelId, bytes }   (ipcRenderer.send, fire-and-forget)
+//   Backpressure: bytes noVNC has consumed. Main pauses the server socket above
+//   a high watermark of unacknowledged vnc:data and resumes as acks arrive.
+export interface VncAckMessage {
+  channelId: string;
+  bytes: number;
+}
 /**
  * The saved login for a VNC session. The one place a stored secret reaches the
  * renderer: noVNC authenticates client-side (VNC DES or Apple Remote Desktop),
@@ -1204,6 +1315,47 @@ export interface VncClosedEvent {
 export interface VncCredentials {
   username: string;
   password: string | null;
+}
+
+// ── Interactive sign-in prompts (event + invoke) ─────────────────────────────
+//
+// event↓ auth:prompt   AuthPromptEvent   — sent to the window that started the connect
+// auth:respond         AuthRespondRequest → OkResult
+// Main asks when a server sends a keyboard-interactive challenge it can't answer from the saved
+// secret (MFA/OTP codes, "Verification code:"), or when a password is needed and none is saved.
+// The connect call stays pending until the user answers or cancels (answers: null = cancel, which
+// fails the connect with "Sign-in cancelled"). Prompts time out after 120 s.
+export interface AuthPromptEvent {
+  promptId: string;
+  sessionLabel: string; // e.g. "deploy@web-1"
+  /** From the server; may be empty. */
+  title: string;
+  instructions: string;
+  prompts: { prompt: string; echo: boolean }[];
+}
+export interface AuthRespondRequest {
+  promptId: string;
+  answers: string[] | null;
+  /** Save the single answer as the profile's password (only offered for a lone password prompt). */
+  remember?: boolean;
+}
+
+// ── Saved port-forward rules (invoke) ────────────────────────────────────────
+//
+// Per-profile tunnels that start automatically when a session for that profile connects.
+// portForward:listSaved { profileId }                   → SavedForwardRule[]
+// portForward:saveRule  SavedForwardRule (id "" = new)  → SavedForwardRule
+// portForward:deleteRule { id }                         → OkResult
+export interface SavedForwardRule {
+  id: string;
+  profileId: string;
+  type: PortForwardType;
+  srcHost: string;
+  srcPort: number;
+  dstHost?: string | null;
+  dstPort?: number | null;
+  autoStart: boolean;
+  label?: string | null;
 }
 
 // ── Channel name constants (single source of truth for both layers) ───────────
@@ -1297,12 +1449,17 @@ export const IPC = {
     done: "transfer:done",
     error: "transfer:error",
     queued: "transfer:queued",
+    active: "transfer:active",
+    checkConflicts: "transfer:checkConflicts",
+    uploadFolder: "transfer:uploadFolder",
+    downloadFolder: "transfer:downloadFolder",
   },
   sync: {
     plan: "sync:plan",
     execute: "sync:execute",
     progress: "sync:progress",
     diff: "sync:diff",
+    cancel: "sync:cancel",
   },
   terminal: {
     open: "terminal:open",
@@ -1311,6 +1468,7 @@ export const IPC = {
     input: "terminal:input",
     data: "terminal:data",
     exit: "terminal:exit",
+    ack: "terminal:ack",
   },
   portForward: {
     start: "portForward:start",
@@ -1325,6 +1483,9 @@ export const IPC = {
     status: "display:status",
     trustPrompt: "display:trustPrompt",
     trustDecision: "display:trustDecision",
+    setVisible: "display:setVisible",
+    detach: "display:detach",
+    sendCtrlAltDel: "display:sendCtrlAltDel",
   },
   sessionImport: {
     parseIni: "sessionImport:parseIni",
@@ -1336,6 +1497,7 @@ export const IPC = {
     credentials: "vnc:credentials",
     data: "vnc:data",
     closed: "vnc:closed",
+    ack: "vnc:ack",
   },
   preferences: {
     get: "preferences:get",
@@ -1368,5 +1530,26 @@ export const IPC = {
   },
   ai: {
     suggest: "ai:suggest",
+  },
+  // window:openSettings                      → void
+  // window:closeSettings                     → void
+  // window:openSessionWindow { sessionId }   → void   (the new window takes over the session; see session-ownership.ts)
+  window: {
+    openSettings: "window:openSettings",
+    closeSettings: "window:closeSettings",
+    openSessionWindow: "window:openSessionWindow",
+  },
+  // event↓ menu:action  (action: MenuAction, see shared/menu-actions.ts) — sent to the focused window
+  menu: {
+    action: "menu:action",
+  },
+  auth: {
+    prompt: "auth:prompt",
+    respond: "auth:respond",
+  },
+  portForwardRules: {
+    listSaved: "portForward:listSaved",
+    saveRule: "portForward:saveRule",
+    deleteRule: "portForward:deleteRule",
   },
 } as const;

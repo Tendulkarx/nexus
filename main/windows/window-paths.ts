@@ -1,6 +1,8 @@
 import * as path from "path";
 import { fileURLToPath, pathToFileURL } from "url";
 
+import { isAppUrl } from "./app-url.js";
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 /**
@@ -27,4 +29,14 @@ export async function getWindowUrl(htmlFileName: string): Promise<string> {
   }
   const builtPath = path.join(__dirname, "..", "renderer", htmlFileName);
   return pathToFileURL(builtPath).toString();
+}
+
+/** The built renderer folder (out/renderer), where production windows load from. */
+export function getRendererDir(): string {
+  return path.join(__dirname, "..", "renderer");
+}
+
+/** True when `url` is one of the app's own pages (dev server or out/renderer). */
+export function isOwnAppUrl(url: string): boolean {
+  return isAppUrl(url, process.env["ELECTRON_RENDERER_URL"], getRendererDir());
 }

@@ -16,6 +16,7 @@ import * as path from "path";
 import ssh2 from "ssh2";
 
 import { OutsideRootError, resolveExisting, resolveForWrite } from "./path-safety.js";
+import { generateHostKey, isUsableHostKey } from "../ssh-host-key.js";
 
 import type { RunningServer, ServerStarter } from "./types.js";
 import type { Attributes, Connection, SFTPWrapper } from "ssh2";
@@ -25,12 +26,16 @@ const { STATUS_CODE } = utils.sftp;
 
 const HOST_KEY_FILE = "sftp-host-key";
 const READDIR_BATCH = 100;
+/** Largest READ we'll serve in one reply (OpenSSH caps at 256 KiB too); the client's requested length can be anything. */
+export const MAX_READ_BYTES = 256 * 1024;
 
 export async function loadOrCreateHostKey(dataDir: string): Promise<string> {
   const file = path.join(dataDir, HOST_KEY_FILE);
   const existing = await fs.readFile(file, "utf-8").catch(() => null);
-  if (existing) return existing;
-  const { private: key } = utils.generateKeyPairSync("ed25519");
+  // A stored key ssh2 can't load (written before generateHostKey() checked) is replaced: clients
+  // see a changed key once, but the server starts.
+  if (existing && isUsableHostKey(existing)) return existing;
+  const key = generateHostKey();
   await fs.mkdir(dataDir, { recursive: true });
   await fs.writeFile(file, key, { mode: 0o600 });
   return key;
@@ -213,9 +218,11 @@ export const startSftpServer: ServerStarter = async ({ config, host, log, dataDi
     sftp.on("READ", (reqid, handle, offset, length) => {
       const h = getHandle(handle);
       if (h?.kind !== "file") return sftp.status(reqid, STATUS_CODE.FAILURE);
-      const buf = Buffer.alloc(length);
+      // The client picks `length`; never allocate more than a sane read (clients just ask again for the rest).
+      const size = Math.min(length, MAX_READ_BYTES);
+      const buf = Buffer.alloc(size);
       void h.fh
-        .read(buf, 0, length, offset)
+        .read(buf, 0, size, offset)
         .then(({ bytesRead }) =>
           bytesRead === 0 ? sftp.status(reqid, STATUS_CODE.EOF) : sftp.data(reqid, buf.subarray(0, bytesRead)),
         )
@@ -276,6 +283,11 @@ export const startSftpServer: ServerStarter = async ({ config, host, log, dataDi
     sftp.on("READLINK", (reqid) => sftp.status(reqid, STATUS_CODE.OP_UNSUPPORTED));
     sftp.on("SYMLINK", (reqid) => sftp.status(reqid, STATUS_CODE.OP_UNSUPPORTED));
 
+    // ssh2 never answers a client's CHANNEL_CLOSE on an SFTP channel by itself (onCHANNEL_CLOSE skips
+    // SFTP), so without this the client waits forever for the close, and the channel and its file
+    // handles stay open until the whole connection drops. A client cancelling a transfer by closing
+    // its channel (Nexus does) would hang.
+    sftp.on("end", () => sftp.end());
     sftp.on("close", () => {
       for (const h of handles.values()) if (h.kind === "file") void h.fh.close().catch(() => {});
       handles.clear();

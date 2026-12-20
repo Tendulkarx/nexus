@@ -86,3 +86,14 @@ function subscribe(listener: () => void): () => void {
 export function useSessionStatus(sessionId: string): SessionStatus {
   return React.useSyncExternalStore(subscribe, () => statuses.get(sessionId) ?? CONNECTED);
 }
+
+/** Current status outside React (e.g. deciding whether closing a tab needs a confirmation). */
+export function getSessionStatus(sessionId: string): SessionStatus {
+  start();
+  return statuses.get(sessionId) ?? CONNECTED;
+}
+
+/** Whether a session still has a live connection: anything but disconnected. */
+export function isSessionLive(sessionId: string): boolean {
+  return getSessionStatus(sessionId).state !== "disconnected";
+}

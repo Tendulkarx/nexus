@@ -6,6 +6,7 @@ import { ipcMain } from "electron";
 
 import { asRecord, reqString } from "./validate.js";
 import { suggestCommand } from "../services/ai-completion-service.js";
+import { aiEndpointProblem } from "../services/ai-endpoint.js";
 import { appSettingsStore } from "../services/app-settings-store.js";
 import { emitToRenderer } from "../services/ipc-emitter.js";
 
@@ -22,10 +23,13 @@ export function registerSettingsHandlers(): void {
     const configObj = asRecord(obj.config, "settings:setAiSuggestConfig");
     const config: AiSuggestConfigInput = {
       enabled: Boolean(configObj.enabled),
-      endpoint: typeof configObj.endpoint === "string" ? configObj.endpoint : "",
+      endpoint: typeof configObj.endpoint === "string" ? configObj.endpoint.trim() : "",
       model: typeof configObj.model === "string" ? configObj.model : "",
-      apiKey: configObj.apiKey === undefined ? undefined : (configObj.apiKey as string | null),
+      apiKey: typeof configObj.apiKey === "string" || configObj.apiKey === null ? configObj.apiKey : undefined,
     };
+    // https only (http just for localhost); appSettingsStore enforces it too.
+    const problem = aiEndpointProblem(config.endpoint);
+    if (problem) throw new Error(problem);
     return appSettingsStore.setAiSuggestConfig(config);
   });
 
@@ -51,7 +55,9 @@ export function registerSettingsHandlers(): void {
   ipcMain.handle(IPC.ai.suggest, async (_e, payload: unknown): Promise<AiSuggestResult> => {
     const obj = asRecord(payload, "ai:suggest");
     const partialCommand = reqString(obj, "partialCommand", "ai:suggest");
-    const recentHistory = Array.isArray(obj.recentHistory) ? (obj.recentHistory as string[]) : [];
+    const recentHistory = Array.isArray(obj.recentHistory)
+      ? obj.recentHistory.filter((line): line is string => typeof line === "string").slice(-50)
+      : [];
     const suggestion = await suggestCommand(partialCommand, recentHistory);
     return { suggestion };
   });
