@@ -92,13 +92,21 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        # Without a certificate, sign ad hoc (identity "-"). A completely unsigned bundle
+        # downloaded from the web is reported as "damaged" on Apple silicon with no way
+        # past it; an ad-hoc signed one gets the normal "can't be verified" prompt.
         run: |
+          identity=()
           if [ -z "$CSC_LINK" ]; then
             export CSC_IDENTITY_AUTO_DISCOVERY=false
             unset CSC_LINK CSC_KEY_PASSWORD
-            echo "::warning::No signing certificate configured; this release is unsigned."
+            identity=(-c.mac.identity=-)
+            echo "::warning::No signing certificate configured; this release is ad-hoc signed."
           fi
-          npx electron-builder --mac --arm64 --publish never
+          npx electron-builder --mac --arm64 --publish never "${identity[@]}"
+
+      - name: Check the app's signature
+        run: codesign --verify --deep --strict --verbose=2 dist/mac-arm64/Nexus.app
 
       # The zip, blockmaps and latest-mac.yml only serve the in-app updater, which can't
       # install into an unsigned app, so unsigned releases carry just the DMG.

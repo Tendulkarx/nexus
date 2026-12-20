@@ -55,9 +55,13 @@ jobs:
       - name: Package a DMG
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          # electron-builder skips all signing on PR builds otherwise. Safe here: the
+          # signature is ad hoc and this job has no certificate or other secrets.
+          CSC_FOR_PULL_REQUEST: "true"
         run: |
-          npx electron-builder --mac dmg --arm64 --publish never
+          npx electron-builder --mac dmg --arm64 --publish never -c.mac.identity=-
           ls dist/*.dmg
+          codesign --verify --deep --strict --verbose=2 dist/mac-arm64/Nexus.app
 
   secrets-scan:
     runs-on: ubuntu-latest
