@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.2.1](https://github.com/Tendulkarx/nexus/compare/v1.2.0...v1.2.1) (2026-12-20)
+
+
+### Fixes
+
+* ad-hoc sign the app so the DMG isn't reported as damaged
+* ad-hoc sign the app when there's no signing certificate
+
 ## [1.2.0](https://github.com/Tendulkarx/nexus/compare/v1.1.1...v1.2.0) (2026-12-20)
 
 
