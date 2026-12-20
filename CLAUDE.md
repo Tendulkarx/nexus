@@ -244,9 +244,10 @@ so a new protocol fails type-checking until it's accepted there.
   add-on included), uploads the DMG (plus the updater's zip, blockmaps and latest-mac.yml once signing secrets exist)
   and only then publishes it. Keep it that way: no release goes public without its DMG. Don't
   edit `version` in package.json or CHANGELOG.md by hand; release-please owns them. The macOS job pins Python 3.11 (`actions/setup-python`): electron-builder rebuilds node-pty and cpu-features with node-gyp 9, which imports `distutils`, gone from Python 3.12 and from macos-latest's default Python. electron-builder 26 should make the pin unnecessary. Signing switches on from
-  repo secrets (see docs/releasing.md). Tests must pass on Linux too: keep macOS-only paths out of them.
-- Packaging: `npx electron-vite build && CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --mac dir` makes
-  an unsigned `dist/mac-arm64/Nexus.app` for local testing. electron-builder unpacks and rebuilds node-pty itself
+  repo secrets (see docs/releasing.md); without them the app is ad-hoc signed (`-c.mac.identity=-`), never left
+  unsigned, because macOS calls an unsigned download "damaged". Tests must pass on Linux too: keep macOS-only paths out of them.
+- Packaging: `npx electron-vite build && CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --mac dir -c.mac.identity=-` makes
+  an ad-hoc signed `dist/mac-arm64/Nexus.app` for local testing. electron-builder unpacks and rebuilds node-pty itself
   (spawn-helper stays executable). Run it with `--user-data-dir=<scratch>` so it doesn't touch real data.
   `build.publish` points at Tendulkarx/nexus; auto-update also needs a signed app (the repo is public, so the updater can read its releases).
 - Terminals are always dark: `.terminal-surface` in `styles.css` re-seeds the theme variables for that

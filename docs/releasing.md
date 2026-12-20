@@ -53,9 +53,12 @@ tag's version number, so only do this when the fix changes nothing in the app it
 
 ## Code signing and notarisation
 
-Until these are set, releases are ad-hoc signed: macOS says the app "can't be
-checked for malicious software" on first open (right-click › Open gets past it), and
-the in-app updater can't install updates, because macOS only applies updates to
+Until these are set, releases are ad-hoc signed (electron-builder `-c.mac.identity=-`;
+CI checks the result with `codesign --verify --deep --strict`). Never ship a bundle
+with no signature at all: macOS calls a downloaded one "damaged" and offers only
+Move to Bin, which is what v1.2.0's first DMG did. An ad-hoc signed app gets "Apple
+could not verify" on first open instead: click Done, then System Settings › Privacy &
+Security › Open Anyway. The in-app updater can't install updates, because macOS only applies updates to
 signed apps. Add them under Settings › Secrets and variables › Actions:
 
 | Secret | What it is |
@@ -96,6 +99,6 @@ on the next release; `build/notarize.cjs` does the notarisation.
 ```sh
 npm run build:native   # optional: RDP
 npm run build
-CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --mac --arm64 --publish never
+CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --mac --arm64 --publish never -c.mac.identity=-
 ls dist/   # .dmg, -mac.zip, blockmaps, latest-mac.yml
 ```
