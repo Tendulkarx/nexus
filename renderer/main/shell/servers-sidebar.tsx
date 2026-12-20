@@ -9,7 +9,8 @@ import * as React from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ChevronRightIcon, CopyIcon, FolderOpenIcon, RefreshCwIcon } from "lucide-react";
 import { cn } from "@renderer/lib/cn";
-import { Button, Input, toast } from "@renderer/lib/ui";
+import { Button, Checkbox, Input, Label, SegmentedControl, Switch, Tooltip, focusRing, toast } from "@renderer/lib/ui";
+import { errorMessage } from "@shared/error-message";
 import { usePersistedState } from "@renderer/lib/hooks";
 import { ipc } from "@renderer/lib/ipc";
 import type { LocalServerKind, LocalServerStatus } from "@shared/ipc-contract";
@@ -113,7 +114,9 @@ function ServerCard({
         if (result.error) setOpen(true);
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(running ? `Couldn't stop the ${name} server` : `Couldn't start the ${name} server`, {
+        description: errorMessage(err),
+      });
     } finally {
       setBusy(false);
     }
@@ -129,17 +132,19 @@ function ServerCard({
   }
 
   function copy(text: string) {
-    void navigator.clipboard.writeText(text).then(() => toast.success("Copied"));
+    void navigator.clipboard.writeText(text).catch((err) =>
+      toast.error("Couldn't copy", { description: errorMessage(err) }),
+    );
   }
 
   return (
-    <div className="rounded-card border border-separator bg-[var(--bg)]">
+    <div className="rounded-card border border-separator bg-bg">
       <div className="flex items-center gap-2 px-3 py-2.5">
         <button
           type="button"
           aria-expanded={open}
           onClick={() => setOpen((v) => !v)}
-          className="flex flex-1 min-w-0 items-start gap-1.5 text-left"
+          className={cn("flex flex-1 min-w-0 items-start gap-1.5 rounded-[5px] text-left", focusRing)}
         >
           <ChevronRightIcon
             className={cn("mt-0.5 size-3.5 shrink-0 text-tertiary transition-transform", open && "rotate-90")}
@@ -156,28 +161,17 @@ function ServerCard({
             </span>
           </span>
         </button>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={running}
-          aria-label={`${running ? "Stop" : "Start"} ${name} server`}
-          disabled={busy || (!running && !canStart)}
-          title={!running && !canStart ? "Choose a folder to share first" : undefined}
-          onClick={() => void toggle()}
-          className="flex h-11 w-11 items-center justify-center disabled:opacity-40"
-        >
-          <span
-            aria-hidden="true"
-            className={cn("flex h-5 w-9 rounded-full transition-colors", running ? "bg-accent" : "bg-control")}
-          >
-            <span
-              className={cn(
-                "m-0.5 size-4 rounded-full bg-white shadow transition-transform",
-                running && "translate-x-4",
-              )}
+        {/* Wrapped so the "choose a folder first" hint still shows while the switch is disabled. */}
+        <Tooltip content={!running && !canStart ? "Choose a folder to share first" : running ? "Stop" : "Start"}>
+          <span className="flex h-11 w-11 items-center justify-center">
+            <Switch
+              checked={running}
+              aria-label={`${name} server`}
+              disabled={busy || (!running && !canStart)}
+              onCheckedChange={() => void toggle()}
             />
           </span>
-        </button>
+        </Tooltip>
       </div>
 
       {running && status && (
@@ -210,7 +204,11 @@ function ServerCard({
         </div>
       )}
 
-      {!running && status?.error && <p className="px-3 pb-2.5 text-xs text-support-red">{status.error}</p>}
+      {!running && status?.error && (
+        <p role="alert" className="px-3 pb-2.5 text-xs text-destructive select-text">
+          {status.error}
+        </p>
+      )}
 
       {open && (
         <div className="flex flex-col gap-2.5 border-t border-separator px-3 py-3 text-xs text-secondary">
@@ -251,40 +249,24 @@ function ServerCard({
                 className="w-24"
               />
             </label>
-            <div role="radiogroup" aria-label="Reachable from" className="flex flex-col gap-1">
-              Reachable from
-              <div className="flex rounded-medium bg-control-subtle p-0.5 w-fit">
-                {(
-                  [
-                    [true, "Local network"],
-                    [false, "This Mac only"],
-                  ] as const
-                ).map(([lan, label]) => (
-                  <button
-                    key={label}
-                    type="button"
-                    role="radio"
-                    aria-checked={settings.lan === lan}
-                    onClick={() => set({ lan })}
-                    className={cn(
-                      "h-6 px-2.5 rounded-[6px] transition-colors",
-                      settings.lan === lan ? "bg-[var(--bg)] text-primary shadow-sm" : "text-secondary",
-                    )}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
+            <div className="flex flex-col gap-1">
+              <span>Reachable from</span>
+              <SegmentedControl
+                aria-label="Reachable from"
+                size="small"
+                value={settings.lan ? "lan" : "local"}
+                onValueChange={(v) => set({ lan: v === "lan" })}
+                options={[
+                  { value: "lan", label: "Local network" },
+                  { value: "local", label: "This Mac only" },
+                ]}
+              />
             </div>
             {(kind === "tftp" || kind === "sftp") && (
-              <label className="flex items-center gap-2 text-primary">
-                <input
-                  type="checkbox"
-                  checked={settings.allowWrites}
-                  onChange={(e) => set({ allowWrites: e.target.checked })}
-                />
+              <Label className="cursor-pointer gap-2 text-xs text-primary">
+                <Checkbox checked={settings.allowWrites} onCheckedChange={(v) => set({ allowWrites: v === true })} />
                 {kind === "tftp" ? "Allow uploads (config backups)" : "Allow uploads and changes"}
-              </label>
+              </Label>
             )}
             {kind === "sftp" && (
               <div className="flex gap-2">

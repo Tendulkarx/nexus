@@ -7,11 +7,27 @@
  * The server speaks first (its RFB version) the instant TCP connects, so data
  * can arrive before vnc:open has told us our channelId. Events for unknown
  * channels are held until the id is known, then replayed or dropped.
+ *
+ * All viewers in a window share one vnc:data and one vnc:closed listener,
+ * routed by channelId. Consumed bytes are acknowledged (vnc:ack) in batches;
+ * main pauses the server socket while too many are outstanding.
  */
 import { ipc } from "@renderer/lib/ipc";
+import { createKeyedDispatcher } from "@renderer/lib/keyed-dispatch";
+import { AckBatcher, VNC_ACK_BATCH } from "@shared/flow-control";
 import type { VncClosedEvent, VncDataEvent } from "@shared/ipc-contract";
 
 type ReadyState = "connecting" | "open" | "closing" | "closed";
+
+const dataEvents = createKeyedDispatcher<VncDataEvent>((l) => ipc.vnc.onData(l), (e) => e.channelId);
+const closedEvents = createKeyedDispatcher<VncClosedEvent>((l) => ipc.vnc.onClosed(l), (e) => e.channelId);
+
+/** The event's bytes as an ArrayBuffer, copying only when the view doesn't cover its whole buffer. */
+export function toArrayBuffer(view: Uint8Array): ArrayBuffer {
+  const { buffer, byteOffset, byteLength } = view;
+  if (byteOffset === 0 && byteLength === buffer.byteLength) return buffer as ArrayBuffer;
+  return buffer.slice(byteOffset, byteOffset + byteLength) as ArrayBuffer;
+}
 
 export class VncChannel {
   // Properties noVNC checks for by name; it sets binaryType and the handlers itself.
@@ -30,12 +46,13 @@ export class VncChannel {
   private channelId: string | null = null;
   private early: (VncDataEvent | VncClosedEvent)[] = [];
   private unsubscribe: (() => void)[] = [];
+  private acks: AckBatcher | null = null;
 
   constructor(sessionId: string) {
-    this.unsubscribe.push(
-      ipc.vnc.onData((e) => this.route(e)),
-      ipc.vnc.onClosed((e) => this.route(e)),
-    );
+    const hold = (e: VncDataEvent | VncClosedEvent) => {
+      if (this.readyState === "connecting") this.early.push(e);
+    };
+    this.unsubscribe.push(dataEvents.onUnrouted(hold), closedEvents.onUnrouted(hold));
     void this.open(sessionId);
   }
 
@@ -48,11 +65,17 @@ export class VncChannel {
         return;
       }
       this.channelId = channelId;
+      for (const off of this.unsubscribe) off();
+      this.acks = new AckBatcher(VNC_ACK_BATCH, (bytes) => ipc.vnc.ack({ channelId, bytes }));
+      this.unsubscribe = [
+        dataEvents.register(channelId, (e) => this.route(e)),
+        closedEvents.register(channelId, (e) => this.route(e)),
+      ];
       this.readyState = "open";
       this.onopen?.(new Event("open"));
       const early = this.early;
       this.early = [];
-      for (const e of early) this.route(e);
+      for (const e of early) if (e.channelId === channelId) this.route(e);
     } catch (err) {
       this.fail(
         err instanceof Error
@@ -63,15 +86,13 @@ export class VncChannel {
   }
 
   private route(e: VncDataEvent | VncClosedEvent) {
-    if (this.channelId === null) {
-      if (this.readyState === "connecting") this.early.push(e);
-      return;
-    }
-    if (e.channelId !== this.channelId) return;
+    if (this.readyState === "closed") return;
     if ("data" in e) {
-      const { buffer, byteOffset, byteLength } = e.data;
-      this.bytesReceived += byteLength;
-      this.onmessage?.({ data: buffer.slice(byteOffset, byteOffset + byteLength) as ArrayBuffer });
+      const bytes = e.data.byteLength;
+      this.bytesReceived += bytes;
+      // noVNC copies into its receive queue and processes it synchronously, so once this returns it's consumed.
+      this.onmessage?.({ data: toArrayBuffer(e.data) });
+      this.acks?.add(bytes);
     } else if (e.error) {
       this.fail(e.error);
     } else {
@@ -102,6 +123,9 @@ export class VncChannel {
     this.readyState = "closed";
     for (const off of this.unsubscribe) off();
     this.unsubscribe = [];
+    this.acks?.dispose();
+    this.acks = null;
+    this.early = [];
     this.onclose?.({ code: wasClean ? 1000 : 1006, reason, wasClean });
   }
 }

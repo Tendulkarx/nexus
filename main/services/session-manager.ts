@@ -18,6 +18,7 @@ import { FtpSession } from "./sessions/ftp-session.js";
 import { LocalShellSession } from "./sessions/local-shell-session.js";
 import { MoshSession } from "./sessions/mosh-session.js";
 import { SerialSession } from "./sessions/serial-session.js";
+import { NO_SIGN_IN_FACTORY, type SignInFactory } from "./sessions/ssh-auth.js";
 import { SshSession } from "./sessions/ssh-session.js";
 import { TelnetSession } from "./sessions/telnet-session.js";
 import { VncSession } from "./sessions/vnc-session.js";
@@ -29,6 +30,7 @@ import type {
   SessionDisconnectedEvent,
   SessionInfo,
 } from "@shared/ipc-contract";
+import type { PromptTarget } from "./auth-prompts.js";
 import type { TerminalCapableSession } from "./sessions/terminal-channel.js";
 
 /** Anything SessionManager can track: a filesystem session (BaseSession), a display session, a mosh session or a local shell. All expose `info` + `close()`. */
@@ -49,10 +51,46 @@ const NO_FILESYSTEM_LABEL: Record<string, string> = {
   serial: "serial",
 };
 
+/** Who to ask when signing in needs the user (MFA codes, a password that isn't saved). */
+export interface ConnectContext {
+  /** The window that started the connect. */
+  owner: PromptTarget | null;
+  signInFor: SignInFactory;
+}
+
+const NO_CONTEXT: ConnectContext = { owner: null, signInFor: NO_SIGN_IN_FACTORY };
+
+/** Per-session cleanup run before a session closes (port forwards, edit watchers, window ownership). */
+export type TeardownHook = (sessionId: string) => Promise<void> | void;
+
 export class SessionManager {
   private sessions = new Map<string, ManagedSession>();
+  private teardownHooks: TeardownHook[] = [];
 
-  async connect(request: SessionConnectRequest): Promise<SessionInfo> {
+  /**
+   * Registers cleanup that must run whenever a session ends — explicit
+   * disconnect, a dropped connection, or its last window going away. Hooks
+   * run before session.close(), since some (remote port forwards) still need
+   * the connection.
+   */
+  addTeardownHook(hook: TeardownHook): () => void {
+    this.teardownHooks.push(hook);
+    return () => {
+      this.teardownHooks = this.teardownHooks.filter((h) => h !== hook);
+    };
+  }
+
+  private async runTeardown(sessionId: string): Promise<void> {
+    for (const hook of this.teardownHooks) {
+      try {
+        await hook(sessionId);
+      } catch (err) {
+        logger.warn("session-manager", "Session teardown step failed", err);
+      }
+    }
+  }
+
+  async connect(request: SessionConnectRequest, context: ConnectContext = NO_CONTEXT): Promise<SessionInfo> {
     const { profile, secret, jumpSecret } = await this.resolveProfile(request);
     const sessionId = randomUUID();
 
@@ -68,7 +106,7 @@ export class SessionManager {
         break;
       case "sftp":
       case "ssh":
-        session = await SshSession.connect(sessionId, profile, secret, jumpSecret);
+        session = await SshSession.connect(sessionId, profile, secret, jumpSecret, context.signInFor(context.owner));
         break;
       case "rdp":
         // Unlike file sessions, this doesn't open a real connection yet — the
@@ -78,13 +116,13 @@ export class SessionManager {
         break;
       case "vnc":
         // Like rdp, nothing connects until the renderer's VNC pane opens a channel (vnc:open).
-        session = new VncSession(sessionId, profile, secret, jumpSecret);
+        session = new VncSession(sessionId, profile, secret, jumpSecret, context.signInFor);
         break;
       case "mosh":
         // Like DisplaySession, this only checks that mosh-client is
         // installed locally — the actual SSH-bootstrap-then-mosh-client dance
         // happens lazily per terminal tab, see MoshSession.openShell().
-        session = await MoshSession.connect(sessionId, profile, secret, jumpSecret);
+        session = await MoshSession.connect(sessionId, profile, secret, jumpSecret, context.signInFor, context.owner);
         break;
       case "telnet":
         session = await TelnetSession.connect(sessionId, profile, secret);
@@ -92,6 +130,13 @@ export class SessionManager {
       case "serial":
         session = await SerialSession.connect(sessionId, profile);
         break;
+      default: {
+        // Profiles are validated at the IPC boundary, but a stored or synced
+        // profile from a newer version could still carry a protocol this build
+        // doesn't know.
+        const unknown: never = profile.protocol;
+        throw new Error(`Unsupported protocol: ${String(unknown)}`);
+      }
     }
 
     this.sessions.set(sessionId, session);
@@ -134,10 +179,15 @@ export class SessionManager {
   /** Called when a session's underlying connection drops on its own (network loss, server restart, etc.) rather than via disconnect(). */
   private async handleUnexpectedDisconnect(sessionId: string, info: SessionInfo, reason: string): Promise<void> {
     // Already torn down by an explicit disconnect() that raced this — nothing to do.
-    if (!this.sessions.has(sessionId)) return;
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
     this.sessions.delete(sessionId);
     logger.warn("session-manager", "Session disconnected unexpectedly", { sessionId, reason });
     emitToRenderer(IPC.session.disconnected, { sessionId, reason } satisfies SessionDisconnectedEvent);
+    // The connection is gone, but its forwards' listeners, edit watchers and
+    // the session's own resources (jump host, SFTP client) aren't.
+    await this.runTeardown(sessionId);
+    await session.close().catch((err) => logger.warn("session-manager", "Error closing dropped session", err));
     await activityLog
       .record("disconnect", `${info.name} (${info.host}) disconnected unexpectedly`, reason)
       .catch((err) => logger.warn("session-manager", "Failed to record activity log entry", err));
@@ -255,11 +305,17 @@ export class SessionManager {
     const session = this.sessions.get(sessionId);
     if (!session) return;
     this.sessions.delete(sessionId);
+    await this.runTeardown(sessionId);
     await session.close();
     logger.info("session-manager", "Disconnected", { sessionId });
     activityLog
       .record("disconnect", `Disconnected from ${session.info.name} (${session.info.host})`)
       .catch((err) => logger.warn("session-manager", "Failed to record activity log entry", err));
+  }
+
+  /** True while `sessionId` is a live session. */
+  has(sessionId: string): boolean {
+    return this.sessions.has(sessionId);
   }
 
   list(): SessionInfo[] {

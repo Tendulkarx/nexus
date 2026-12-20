@@ -49,6 +49,7 @@ const activityLog = { record: vi.fn().mockResolvedValue(undefined) };
 vi.mock("./activity-log.js", () => ({ activityLog }));
 
 vi.mock("./notification-service.js", () => ({ notify: vi.fn() }));
+vi.mock("./ipc-emitter.js", () => ({ emitToRenderer: vi.fn() }));
 
 // BaseSession is a real abstract class (no side effects) — leave unmocked so
 // `session instanceof BaseSession` in session-manager.ts still works against
@@ -176,6 +177,7 @@ describe("SessionManager", () => {
       expect.objectContaining({ id: "p1" }),
       "typed-override",
       null,
+      expect.anything(), // the window's sign-in prompts
     );
   });
 
@@ -206,6 +208,7 @@ describe("SessionManager", () => {
       expect.objectContaining({ id: "p1" }),
       "stored-password",
       "stored-jump-password",
+      expect.anything(), // the window's sign-in prompts
     );
   });
 
@@ -241,6 +244,7 @@ describe("SessionManager", () => {
       }),
       "hunter2",
       "jump-hunter2",
+      expect.anything(),
     );
   });
 
@@ -365,5 +369,48 @@ describe("SessionManager", () => {
     expect(failing.close).toHaveBeenCalledTimes(1);
     expect(ok.close).toHaveBeenCalledTimes(1);
     expect(manager.list()).toHaveLength(0);
+  });
+
+  it("throws for a protocol it doesn't know instead of falling through", async () => {
+    const manager = new SessionManager();
+    await expect(manager.connect(inlineRequest("gopher" as never))).rejects.toThrow(/unsupported protocol/i);
+    expect(manager.list()).toHaveLength(0);
+  });
+
+  it("disconnect() runs teardown hooks before closing the session", async () => {
+    const order: string[] = [];
+    const session = new FakeSshSession(makeInfo());
+    session.close.mockImplementation(async () => void order.push("close"));
+    FakeSshSession.connect.mockImplementation(async (sessionId: string) => {
+      session.info = { ...session.info, sessionId };
+      return session;
+    });
+    const manager = new SessionManager();
+    manager.addTeardownHook(async (id) => void order.push(`hook:${id}`));
+    manager.addTeardownHook(() => {
+      throw new Error("a failing hook doesn't stop the rest");
+    });
+    const info = await manager.connect(inlineRequest("sftp"));
+
+    await manager.disconnect(info.sessionId);
+    expect(order).toEqual([`hook:${info.sessionId}`, "close"]);
+  });
+
+  it("an unexpected disconnect runs teardown hooks and closes the session", async () => {
+    const session = new FakeSshSession(makeInfo());
+    FakeSshSession.connect.mockImplementation(async (sessionId: string) => {
+      session.info = { ...session.info, sessionId };
+      return session;
+    });
+    const manager = new SessionManager();
+    const hook = vi.fn();
+    manager.addTeardownHook(hook);
+    const info = await manager.connect(inlineRequest("sftp"));
+
+    const onClose = session.onUnexpectedClose.mock.calls[0][0] as (reason: string) => void;
+    onClose("network down");
+    await vi.waitFor(() => expect(session.close).toHaveBeenCalledTimes(1));
+    expect(hook).toHaveBeenCalledWith(info.sessionId);
+    expect(manager.has(info.sessionId)).toBe(false);
   });
 });

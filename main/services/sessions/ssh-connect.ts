@@ -3,60 +3,113 @@
  * MoshSession (which opens a plain ssh2 Client purely to run `mosh-server`
  * remotely and read its bootstrap output — see mosh-session.ts).
  */
-import * as fsp from "fs/promises";
-
-import { dialog } from "electron";
+import { BrowserWindow, dialog } from "electron";
 import { Client } from "ssh2";
 
+import { configureAuth, NO_SIGN_IN, pauseHandshakeTimeout, type SignIn } from "./ssh-auth.js";
 import { fingerprintKey, knownHostsStore } from "../known-hosts-store.js";
 import { logger } from "../../logger.js";
 import { appSettingsStore } from "../app-settings-store.js";
+import {
+  formatStoredFingerprint,
+  keyTypeOf,
+  lookupKnownHost,
+  openSshFingerprint,
+  readOpenSshKnownHosts,
+} from "../openssh-known-hosts.js";
 
 import type { JumpHost } from "@shared/ipc-contract";
+import type { MessageBoxOptions } from "electron";
 import type { ClientChannel, ConnectConfig } from "ssh2";
 
+/** Shows a message box as a sheet on the focused window when there is one. */
+async function askUser(options: MessageBoxOptions): Promise<number> {
+  let parent: BrowserWindow | null = null;
+  try {
+    parent = BrowserWindow.getFocusedWindow();
+  } catch {
+    parent = null; // tests mock electron without BrowserWindow
+  }
+  const result =
+    parent && !parent.isDestroyed()
+      ? await dialog.showMessageBox(parent, options)
+      : await dialog.showMessageBox(options);
+  return result.response;
+}
+
 /**
- * Trust-on-first-use host key verification. First connection to a host:port
- * records its key fingerprint; later connections compare against it and
- * block (with a native warning dialog) on mismatch, since that indicates a
- * possible MITM attack or a reinstalled/rotated server host key.
+ * Host key verification. A key Nexus has already trusted for host:port, or
+ * one ~/.ssh/known_hosts lists for it, is accepted silently. A host seen for
+ * the first time asks the user (key type and SHA256 fingerprint). A key that
+ * differs from the one Nexus or OpenSSH recorded shows both fingerprints and
+ * warns, since that can mean someone is intercepting the connection.
  */
-export async function verifyHostKey(host: string, port: number, key: Buffer): Promise<boolean> {
+export async function verifyHostKey(
+  host: string,
+  port: number,
+  key: Buffer,
+  /** Called just before a dialog opens — see pauseHandshakeTimeout(). */
+  onPrompt?: () => void,
+): Promise<boolean> {
   const fingerprint = fingerprintKey(key);
   const stored = await knownHostsStore.get("ssh", host, port);
+  if (stored === fingerprint) return true;
 
-  if (!stored) {
+  const openssh = lookupKnownHost(await readOpenSshKnownHosts(), host, port || 22, key);
+  if (openssh.status === "match") {
     await knownHostsStore.trust("ssh", host, port, fingerprint);
-    logger.info("ssh", "Trusting new host key on first use", { host, port });
+    logger.info("ssh", "Host key matches ~/.ssh/known_hosts; trusting it", { host, port });
     return true;
   }
 
-  if (stored === fingerprint) {
-    return true;
-  }
+  const keyType = keyTypeOf(key) ?? "unknown key type";
+  const newFingerprint = openSshFingerprint(key);
+  const oldFingerprint = stored ? formatStoredFingerprint(stored) : openssh.status === "changed" ? openssh.knownFingerprint : null;
 
-  logger.warn("ssh", "Host key mismatch — possible MITM or reinstalled server", { host, port });
-  const result = await dialog.showMessageBox({
-    type: "warning",
-    title: "Host Key Changed",
-    message: `The host key for ${host}:${port} has changed since you last connected.`,
-    detail:
-      "This could mean the server was reinstalled or its key was rotated — or it could mean someone is " +
-      "intercepting your connection. Only continue if you're sure this is expected.",
-    buttons: ["Cancel", "Connect Anyway"],
-    defaultId: 0,
-    cancelId: 0,
-    noLink: true,
-  });
-
-  if (result.response === 1) {
+  onPrompt?.();
+  if (oldFingerprint) {
+    logger.warn("ssh", "Host key mismatch — possible MITM or reinstalled server", { host, port });
+    const response = await askUser({
+      type: "warning",
+      title: "Host Key Changed",
+      message: `The host key for ${host}:${port} has changed.`,
+      detail:
+        `Previously recorded (${stored ? "Nexus" : "~/.ssh/known_hosts"}):\n${oldFingerprint}\n\n` +
+        `Now presented (${keyType}):\n${newFingerprint}\n\n` +
+        "This could mean the server was reinstalled or its key was rotated — or it could mean someone is " +
+        "intercepting your connection. Only continue if you're sure this is expected.",
+      buttons: ["Cancel", "Connect Anyway"],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    });
+    if (response !== 1) return false;
     await knownHostsStore.trust("ssh", host, port, fingerprint);
     logger.warn("ssh", "User accepted new host key after mismatch warning", { host, port });
     return true;
   }
 
-  return false;
+  const response = await askUser({
+    type: "question",
+    title: "Unknown Host",
+    message: `Trust ${host}:${port}?`,
+    detail:
+      `Nexus hasn't connected to this server before. Its ${keyType} key fingerprint is:\n\n${newFingerprint}\n\n` +
+      "If you're not sure this is the right server, check the fingerprint with its administrator. " +
+      "Connecting trusts this host from now on.",
+    buttons: ["Cancel", "Connect"],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+  });
+  if (response !== 1) return false;
+  await knownHostsStore.trust("ssh", host, port, fingerprint);
+  logger.info("ssh", "User trusted new host key", { host, port });
+  return true;
 }
+
+// Lives with the sign-in code, which pauses it for auth prompts too.
+export { pauseHandshakeTimeout };
 
 /**
  * Connects to a jump/bastion host as a plain ssh2 Client (no SFTP needed
@@ -70,9 +123,11 @@ export async function connectViaJumpHost(
   jumpSecret: string | null,
   targetHost: string,
   targetPort: number,
+  signIn: SignIn = NO_SIGN_IN,
 ): Promise<{ client: Client; sock: ClientChannel }> {
   const jumpHostAddr = jump.host;
   const jumpPort = jump.port || 22;
+  const client = new Client();
   const config: ConnectConfig = {
     host: jumpHostAddr,
     port: jumpPort,
@@ -81,7 +136,7 @@ export async function connectViaJumpHost(
     // Settings › Sessions; 0 turns keepalives off.
     keepaliveInterval: (await appSettingsStore.getPreferences()).sessions.keepaliveSeconds * 1000,
     hostVerifier: (key: Buffer, verify: (ok: boolean) => void) => {
-      verifyHostKey(jumpHostAddr, jumpPort, key)
+      verifyHostKey(jumpHostAddr, jumpPort, key, () => pauseHandshakeTimeout(client))
         .then(verify)
         .catch((err) => {
           logger.error("ssh", "Jump host key verification failed", err);
@@ -90,23 +145,30 @@ export async function connectViaJumpHost(
     },
   };
 
-  if (jump.authType === "key") {
-    if (!jump.privateKeyPath) {
-      throw new Error("Jump host key authentication selected but no private key file was provided");
-    }
-    config.privateKey = await fsp.readFile(jump.privateKeyPath);
-    if (jumpSecret) config.passphrase = jumpSecret;
-  } else {
-    if (!jumpSecret) throw new Error("No password provided for the jump host connection");
-    config.password = jumpSecret;
-  }
+  const auth = await configureAuth(
+    client,
+    config,
+    {
+      role: "jump",
+      authType: jump.authType,
+      username: jump.username,
+      host: jumpHostAddr,
+      privateKeyPath: jump.privateKeyPath,
+      secret: jumpSecret,
+    },
+    signIn,
+  );
 
-  const client = new Client();
-  await new Promise<void>((resolve, reject) => {
-    client.once("ready", resolve);
-    client.once("error", reject);
-    client.connect(config);
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      client.once("ready", resolve);
+      client.once("error", reject);
+      client.connect(config);
+    });
+  } catch (err) {
+    client.end();
+    throw auth.failure ?? err;
+  }
 
   try {
     const sock = await new Promise<ClientChannel>((resolve, reject) => {

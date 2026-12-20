@@ -33,4 +33,24 @@ describe("describeConnectFailure", () => {
       describeConnectFailure("Error invoking remote method 'session:connect': Error: Something odd", profile).title,
     ).toBe("Something odd");
   });
+
+  it("gives agent users an agent-specific hint", () => {
+    expect(
+      describeConnectFailure("All configured authentication methods failed", { ...profile, authType: "agent" }).hint,
+    ).toMatch(/SSH agent/);
+  });
+
+  it("treats a cancelled sign-in prompt as no error", () => {
+    const msg = describeConnectFailure(
+      new Error("Error invoking remote method 'session:connect': Error: Sign-in cancelled"),
+      profile,
+    );
+    expect(msg.cancelled).toBe(true);
+  });
+
+  it("accepts an Error object as well as a string", () => {
+    expect(describeConnectFailure(new Error("connect ECONNREFUSED 10.0.0.5:22"), profile).title).toBe(
+      "Nothing is accepting connections on prdsrv2:22",
+    );
+  });
 });

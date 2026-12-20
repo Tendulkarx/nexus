@@ -1,6 +1,7 @@
 import * as React from "react";
 import { RadioGroup as Rx } from "radix-ui";
 import { cn } from "../cn";
+import { focusRing } from "./primitives";
 
 interface RadioGroupProps extends React.ComponentPropsWithoutRef<typeof Rx.Root> {
   orientation?: "horizontal" | "vertical";
@@ -20,8 +21,9 @@ export const RadioGroupItem = React.forwardRef<HTMLButtonElement, React.Componen
     <Rx.Item
       ref={ref}
       className={cn(
-        "flex size-4 items-center justify-center rounded-full border border-field outline-none",
-        "data-[state=checked]:border-accent",
+        "flex size-4 shrink-0 items-center justify-center rounded-full border border-field transition-colors",
+        focusRing,
+        "data-[state=checked]:border-accent disabled:opacity-50",
         className,
       )}
       {...props}

@@ -4,6 +4,7 @@
  */
 import type { ReactNode } from "react";
 import { cn } from "@renderer/lib/cn";
+import { Field as UiField } from "@renderer/lib/ui";
 
 interface ToolLayoutProps {
   title: string;
@@ -46,12 +47,12 @@ export function ToolLayout({ title, description, form, progress, status, childre
   );
 }
 
+/** A compact labelled control for a tool's form row: lib/ui's Field, so Input and Select get a real <label for>. */
 export function Field({ label, className, children }: { label: string; className?: string; children: ReactNode }) {
   return (
-    <label className={cn("flex flex-col gap-1 text-xs text-secondary", className)}>
-      {label}
+    <UiField label={label} labelClassName="text-xs text-secondary" className={cn("gap-1 py-0", className)}>
       {children}
-    </label>
+    </UiField>
   );
 }
 
@@ -59,7 +60,7 @@ export function Field({ label, className, children }: { label: string; className
 export function ResultsTable({ columns, children }: { columns: string[]; children: ReactNode }) {
   return (
     <table className="w-full text-sm">
-      <thead className="sticky top-0 bg-[var(--bg)] text-left text-xs text-secondary">
+      <thead className="sticky top-0 bg-bg text-left text-xs text-secondary">
         <tr>
           {columns.map((c) => (
             <th key={c} scope="col" className="px-5 py-2 font-medium border-b border-separator">

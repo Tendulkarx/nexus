@@ -6,6 +6,7 @@ import * as path from "path";
 import ssh2, { Client } from "ssh2";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { generateHostKey } from "./ssh-host-key.js";
 import { attachX11Forwarding, parseDisplay, parseXauthList } from "./x11.js";
 
 describe("parseDisplay", () => {
@@ -50,7 +51,7 @@ describe("attachX11Forwarding", () => {
   });
 
   it("asks for X11 on the shell and relays X11 channels to the local display", async () => {
-    const { private: hostKey } = ssh2.utils.generateKeyPairSync("ed25519");
+    const hostKey = generateHostKey();
     let x11Requested: { protocol: string; cookie: string } | null = null;
 
     // Stub SSH server: accepts any login and, once a shell with X11 is open,

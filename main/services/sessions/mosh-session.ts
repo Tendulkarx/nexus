@@ -26,8 +26,10 @@ import { Client } from "ssh2";
 
 import { logger } from "../../logger.js";
 import { PtyChannel } from "./local-shell-session.js";
-import { connectViaJumpHost, verifyHostKey } from "./ssh-connect.js";
+import { configureAuth, NO_SIGN_IN_FACTORY, type SignInFactory } from "./ssh-auth.js";
+import { connectViaJumpHost, pauseHandshakeTimeout, verifyHostKey } from "./ssh-connect.js";
 
+import type { PromptTarget } from "../auth-prompts.js";
 import type { ConnectionProfile } from "@shared/ipc-contract";
 import type { SessionInfo } from "@shared/ipc-contract";
 import type { TerminalChannel } from "./terminal-channel.js";
@@ -54,6 +56,9 @@ export function parseMoshServerOutput(output: string): { port: number; key: stri
  * Apps opened from Finder get launchd's minimal PATH, which has no Homebrew,
  * so the usual install locations are checked as well as `which`.
  */
+/** Longest the SSH bootstrap waits for `mosh-server new` to print its connection line. */
+const MOSH_BOOTSTRAP_TIMEOUT_MS = 20_000;
+
 const MOSH_CLIENT_CANDIDATES = ["/opt/homebrew/bin/mosh-client", "/usr/local/bin/mosh-client", "/opt/local/bin/mosh-client"];
 
 async function findMoshClient(): Promise<string> {
@@ -80,9 +85,15 @@ export class MoshSession {
    */
   readonly injectShellIntegration = false;
   private readonly profile: ConnectionProfile;
-  private readonly secret: string | null;
+  /** Not readonly: a password typed at a prompt is kept for this session's later tabs. */
+  private secret: string | null;
   private readonly jumpSecret: string | null;
   private readonly moshClientPath: string;
+  private readonly signInFor: SignInFactory;
+  /** The window that connected; asked for sign-in details when the window opening a terminal isn't known. */
+  private readonly connectWindow: PromptTarget | null;
+  /** mosh-client processes this session started, so close() can end them (they don't die with any SSH connection). */
+  private readonly channels = new Set<PtyChannel>();
 
   private constructor(
     sessionId: string,
@@ -90,11 +101,15 @@ export class MoshSession {
     secret: string | null,
     jumpSecret: string | null,
     moshClientPath: string,
+    signInFor: SignInFactory,
+    connectWindow: PromptTarget | null,
   ) {
     this.profile = profile;
     this.secret = secret;
     this.jumpSecret = jumpSecret;
     this.moshClientPath = moshClientPath;
+    this.signInFor = signInFor;
+    this.connectWindow = connectWindow;
     this.onConnectCommand = profile.onConnectCommand ?? null;
     this.info = {
       sessionId,
@@ -120,16 +135,19 @@ export class MoshSession {
     profile: ConnectionProfile,
     secret: string | null,
     jumpSecret: string | null = null,
+    signInFor: SignInFactory = NO_SIGN_IN_FACTORY,
+    connectWindow: PromptTarget | null = null,
   ): Promise<MoshSession> {
     if (profile.protocol !== "mosh") {
       throw new Error(`MoshSession created for non-mosh protocol: ${profile.protocol}`);
     }
     const moshClientPath = await findMoshClient();
-    return new MoshSession(sessionId, profile, secret, jumpSecret, moshClientPath);
+    return new MoshSession(sessionId, profile, secret, jumpSecret, moshClientPath, signInFor, connectWindow);
   }
 
-  async openShell(cols: number, rows: number): Promise<TerminalChannel> {
-    const { port, key } = await this.bootstrapMoshServer();
+  /** `opener` is the window opening the terminal; MFA prompts for the bootstrap go there. */
+  async openShell(cols: number, rows: number, opener: PromptTarget | null = null): Promise<TerminalChannel> {
+    const { port, key } = await this.bootstrapMoshServer(opener ?? this.connectWindow);
     logger.info("mosh", "Bootstrapped mosh-server, spawning local mosh-client", {
       sessionId: this.info.sessionId,
       port,
@@ -146,20 +164,25 @@ export class MoshSession {
       // mosh-client refuses to start without a UTF-8 locale, and Finder-launched apps often have none.
       env: { ...process.env, TERM: "xterm-256color", LANG: process.env.LANG || "en_US.UTF-8", MOSH_KEY: key },
     });
-    return new PtyChannel(proc);
+    const channel = new PtyChannel(proc);
+    this.channels.add(channel);
+    channel.on("exit", () => this.channels.delete(channel));
+    return channel;
   }
 
   /** SSHes into the target, runs mosh-server, and parses its bootstrap output. */
-  private async bootstrapMoshServer(): Promise<{ port: number; key: string }> {
+  private async bootstrapMoshServer(promptIn: PromptTarget | null): Promise<{ port: number; key: string }> {
+    const signIn = this.signInFor(promptIn);
     const host = this.profile.host;
     const port = this.profile.port || 22;
+    const client = new Client();
     const config: ConnectConfig = {
       host,
       port,
       username: this.profile.username,
       readyTimeout: 20_000,
       hostVerifier: (key: Buffer, verify: (ok: boolean) => void) => {
-        verifyHostKey(host, port, key)
+        verifyHostKey(host, port, key, () => pauseHandshakeTimeout(client))
           .then(verify)
           .catch((err) => {
             logger.error("mosh", "Host key verification failed", err);
@@ -168,33 +191,48 @@ export class MoshSession {
       },
     };
 
-    if (this.profile.authType === "key") {
-      if (!this.profile.privateKeyPath) {
-        throw new Error("Key authentication selected but no private key file was provided");
-      }
-      config.privateKey = await fsp.readFile(this.profile.privateKeyPath);
-      if (this.secret) config.passphrase = this.secret;
-    } else {
-      if (!this.secret) throw new Error("No password provided for this connection");
-      config.password = this.secret;
-    }
+    const auth = await configureAuth(
+      client,
+      config,
+      {
+        role: "target",
+        authType: this.profile.authType,
+        username: this.profile.username,
+        host,
+        privateKeyPath: this.profile.privateKeyPath,
+        secret: this.secret,
+      },
+      signIn,
+    );
 
     let jumpClient: Client | null = null;
     if (this.profile.jumpHost) {
-      const jump = await connectViaJumpHost(this.profile.jumpHost, this.jumpSecret, host, port);
+      const jump = await connectViaJumpHost(this.profile.jumpHost, this.jumpSecret, host, port, signIn);
       jumpClient = jump.client;
       config.sock = jump.sock;
     }
 
-    const client = new Client();
     try {
-      await new Promise<void>((resolve, reject) => {
-        client.once("ready", resolve);
-        client.once("error", reject);
-        client.connect(config);
-      });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          client.once("ready", resolve);
+          client.once("error", reject);
+          client.connect(config);
+        });
+      } catch (err) {
+        throw auth.failure ?? err;
+      }
+      // Every tab bootstraps its own connection; don't ask again for a password typed for an earlier one.
+      if (this.profile.authType === "password") this.secret = auth.secret;
 
+      let bootstrapTimer: NodeJS.Timeout | undefined;
       const output = await new Promise<string>((resolve, reject) => {
+        // A remote shell that hangs (a login script waiting for input, a stuck
+        // mount) would otherwise leave the terminal tab spinning forever.
+        bootstrapTimer = setTimeout(
+          () => reject(new Error("Timed out waiting for mosh-server to start on the remote host")),
+          MOSH_BOOTSTRAP_TIMEOUT_MS,
+        );
         // Forcing a UTF-8 locale matters here — mosh-server refuses to start
         // ("needs a UTF-8 native locale to run") when the remote shell's
         // default locale isn't UTF-8, which is common on a bare `exec` (no
@@ -219,7 +257,7 @@ export class MoshSession {
             else reject(new Error(stderr.trim() || "mosh-server produced no output — is it installed on the remote host?"));
           });
         });
-      });
+      }).finally(() => clearTimeout(bootstrapTimer));
 
       return parseMoshServerOutput(output);
     } finally {
@@ -229,8 +267,10 @@ export class MoshSession {
   }
 
   async close(): Promise<void> {
-    // Nothing persistent to tear down here — each openShell() call's SSH
-    // bootstrap connection already closed itself; TerminalService owns the
-    // lifecycle of the spawned mosh-client processes (PtyChannel.close()).
+    // Each openShell() call's SSH bootstrap connection already closed itself;
+    // what's left are the local mosh-client processes, which would otherwise
+    // keep running after the session (or the window that owned it) is gone.
+    for (const channel of this.channels) channel.close();
+    this.channels.clear();
   }
 }

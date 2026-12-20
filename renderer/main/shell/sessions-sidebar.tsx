@@ -6,9 +6,10 @@
  */
 import * as React from "react";
 import { useQuery } from "@tanstack/react-query";
-import { PlusIcon, ChevronRightIcon, LayoutGridIcon, SquareTerminalIcon } from "lucide-react";
+import { PlusIcon, ChevronRightIcon, LayoutGridIcon, SquareTerminalIcon, RotateCwIcon } from "lucide-react";
 import { cn } from "@renderer/lib/cn";
-import { Button, Input } from "@renderer/lib/ui";
+import { Button, Input, ProtocolBadge, focusRing } from "@renderer/lib/ui";
+import { errorMessage } from "@shared/error-message";
 import { ipc } from "@renderer/lib/ipc";
 import { openLocalShell } from "@renderer/lib/local-shell";
 import { getSession } from "@renderer/lib/sessions";
@@ -75,7 +76,10 @@ export function SessionsSidebar() {
         <button
           type="button"
           onClick={() => void openLocalShell()}
-          className="flex w-full items-center gap-2 rounded-medium px-2 py-1.5 text-sm text-left text-primary hover:bg-control-subtle"
+          className={cn(
+            "flex w-full items-center gap-2 rounded-medium px-2 py-1.5 text-sm text-left text-primary hover:bg-control-subtle",
+            focusRing,
+          )}
         >
           <SquareTerminalIcon className="size-3.5 shrink-0 text-secondary" aria-hidden="true" />
           <span className="flex-1">Local shell</span>
@@ -86,7 +90,22 @@ export function SessionsSidebar() {
       </div>
 
       <div className="flex-1 min-h-0 overflow-y-auto px-1.5 pb-2">
-        {connectionsQuery.isLoading ? null : groups.length === 0 ? (
+        {connectionsQuery.isPending ? (
+          <div role="status" aria-label="Loading connections" className="flex flex-col gap-1.5 px-2 py-2">
+            {[0, 1, 2].map((i) => (
+              <div key={i} className="h-6 animate-pulse rounded-medium bg-control-subtle" />
+            ))}
+          </div>
+        ) : connectionsQuery.isError ? (
+          <div role="alert" className="flex flex-col items-center gap-2 px-2 py-6 text-center">
+            <p className="text-xs font-medium text-primary">Couldn&apos;t load connections</p>
+            <p className="text-xs text-secondary select-text break-words">{errorMessage(connectionsQuery.error)}</p>
+            <Button variant="filled" size="small" onClick={() => void connectionsQuery.refetch()}>
+              <RotateCwIcon className="size-3.5" />
+              Try Again
+            </Button>
+          </div>
+        ) : groups.length === 0 ? (
           <p className="px-2 py-6 text-center text-xs text-secondary">
             {profiles.length === 0 ? "No saved connections yet." : "No sessions match that filter."}
           </p>
@@ -99,7 +118,10 @@ export function SessionsSidebar() {
                   type="button"
                   aria-expanded={!isCollapsed}
                   onClick={() => toggleGroup(group.key)}
-                  className="flex w-full items-center gap-1 rounded-medium px-1.5 py-1 text-xs font-semibold text-secondary hover:text-primary"
+                  className={cn(
+                    "flex w-full items-center gap-1 rounded-medium px-1.5 py-1 text-xs font-semibold text-secondary hover:text-primary",
+                    focusRing,
+                  )}
                 >
                   <ChevronRightIcon className={cn("size-3 transition-transform", !isCollapsed && "rotate-90")} />
                   <span className="flex-1 truncate text-left">{group.name}</span>
@@ -117,6 +139,7 @@ export function SessionsSidebar() {
                         title={`${profile.username}@${profile.host}:${profile.port}`}
                         className={cn(
                           "flex w-full items-center gap-2 rounded-medium px-2 py-1.5 text-sm text-left transition-colors",
+                          focusRing,
                           selected ? "bg-accent/15 text-primary" : "text-primary hover:bg-control-subtle",
                         )}
                       >
@@ -127,9 +150,7 @@ export function SessionsSidebar() {
                         )}
                         <span className="flex-1 min-w-0 truncate">{profile.name}</span>
                         {openSessionId && <span className="text-[11px] text-secondary">Open</span>}
-                        <span className="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] uppercase bg-control-subtle text-secondary">
-                          {profile.protocol}
-                        </span>
+                        <ProtocolBadge protocol={profile.protocol} size="small" hideIcon />
                       </button>
                     );
                   })}

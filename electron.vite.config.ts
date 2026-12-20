@@ -2,6 +2,29 @@ import { resolve } from "node:path";
 import { defineConfig, externalizeDepsPlugin } from "electron-vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
+import type { Plugin } from "vite";
+
+import { injectContentSecurityPolicy } from "./main/windows/csp";
+
+/**
+ * Adds the Content-Security-Policy <meta> to every renderer page: strict in
+ * builds, relaxed in `electron-vite dev` for the dev server, HMR and
+ * react-refresh's inline preamble. See main/windows/csp.ts.
+ */
+function rendererCsp(): Plugin {
+  let mode: "development" | "production" = "production";
+  return {
+    name: "nexus-renderer-csp",
+    configResolved(config) {
+      mode = config.command === "serve" ? "development" : "production";
+    },
+    transformIndexHtml: {
+      // After Vite's own transforms, so the hashes cover the final inline scripts.
+      order: "post",
+      handler: (html) => injectContentSecurityPolicy(html, mode),
+    },
+  };
+}
 
 // `ssh2` (used by ssh2-sftp-client and the interactive terminal) can't be bundled
 // into the main process: its agent.js relies on `__dirname` and it ships an
@@ -54,6 +77,9 @@ export default defineConfig({
     root: resolve(__dirname, "renderer"),
     build: {
       outDir: resolve(__dirname, "out/renderer"),
+      // electron-vite turns minification off by default; the renderer bundles are large enough
+      // (CodeMirror, xterm, noVNC, Radix) that parse time at startup is worth the saving.
+      minify: true,
       rollupOptions: {
         input: {
           "main-window": resolve(__dirname, "renderer/main-window.html"),
@@ -74,6 +100,6 @@ export default defineConfig({
     optimizeDeps: {
       esbuildOptions: { target: "esnext" },
     },
-    plugins: [react(), tailwindcss()],
+    plugins: [react(), tailwindcss(), rendererCsp()],
   },
 });

@@ -16,6 +16,7 @@ import {
   type KdfParams,
   type EncryptedPayload,
 } from "./connection-export-crypto.js";
+import { coerceConnectionInput } from "./connection-input.js";
 
 import type {
   AuthType,
@@ -87,7 +88,7 @@ export async function exportConnections(request: ConnectionsExportRequest): Prom
   const selectedDTOs = selectedIds ? allProfiles.filter((p) => selectedIds.has(p.id)) : allProfiles;
 
   const kdf = request.includeSecrets ? generateKdfParams() : undefined;
-  const key = request.includeSecrets && kdf && request.password ? deriveExportKey(request.password, kdf) : null;
+  const key = request.includeSecrets && kdf && request.password ? await deriveExportKey(request.password, kdf) : null;
 
   const usedFolderIds = new Set<string>();
   const profiles: ExportedProfile[] = [];
@@ -164,7 +165,7 @@ export async function importConnections(request: ConnectionsImportRequest): Prom
     throw new Error("This file's secrets are password-protected — enter the export password to import them");
   }
   const key = file.secretsIncluded && file.kdf && request.password
-    ? deriveExportKey(request.password, file.kdf)
+    ? await deriveExportKey(request.password, file.kdf)
     : null;
 
   // Fail fast (before creating anything) if the password is wrong — GCM auth-tag
@@ -180,41 +181,40 @@ export async function importConnections(request: ConnectionsImportRequest): Prom
     }
   }
 
+  // Every profile goes through the same coercion as connections:create, and
+  // all of them are checked before anything is created, so a bad entry fails
+  // the import instead of leaving half of it behind.
+  const inputs: ConnectionInput[] = file.profiles.map((p, index) => {
+    const candidate: Record<string, unknown> = {
+      ...(typeof p === "object" && p !== null ? p : {}),
+      secret: p?.secret && key ? decryptSecret(p.secret, key) : undefined,
+      jumpHost: p?.jumpHost
+        ? { ...p.jumpHost, secret: p.jumpHost.secret && key ? decryptSecret(p.jumpHost.secret, key) : undefined }
+        : null,
+    };
+    try {
+      return coerceConnectionInput(candidate, `profile ${index + 1}`);
+    } catch (err) {
+      const name = typeof p?.name === "string" && p.name ? ` ("${p.name}")` : "";
+      throw new Error(`Import file has an invalid profile${name}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
   // Folders are imported flat (parentId is dropped): the app's current folder
   // UI has no nesting affordance to preserve anyway (see connection-manager-view.tsx).
   const folderIdMap = new Map<string, string>();
   for (const folder of file.folders) {
+    if (typeof folder?.id !== "string" || typeof folder.name !== "string" || !folder.name) continue;
     const created = await connectionStore.createFolder(folder.name, null);
     folderIdMap.set(folder.id, created.id);
   }
 
   let profileCount = 0;
-  for (const p of file.profiles) {
-    const input: ConnectionInput = {
-      name: p.name,
-      protocol: p.protocol,
-      host: p.host,
-      port: p.port,
-      username: p.username,
-      authType: p.authType,
-      privateKeyPath: p.privateKeyPath,
-      folderId: p.folderId ? (folderIdMap.get(p.folderId) ?? null) : null,
-      tags: p.tags,
-      defaultRemotePath: p.defaultRemotePath,
-      color: p.color,
-      secret: p.secret && key ? decryptSecret(p.secret, key) : undefined,
-      jumpHost: p.jumpHost
-        ? {
-            host: p.jumpHost.host,
-            port: p.jumpHost.port,
-            username: p.jumpHost.username,
-            authType: p.jumpHost.authType,
-            privateKeyPath: p.jumpHost.privateKeyPath,
-            secret: p.jumpHost.secret && key ? decryptSecret(p.jumpHost.secret, key) : undefined,
-          }
-        : null,
-    };
-    await connectionStore.create(input);
+  for (const input of inputs) {
+    await connectionStore.create({
+      ...input,
+      folderId: input.folderId ? (folderIdMap.get(input.folderId) ?? null) : null,
+    });
     profileCount++;
   }
 

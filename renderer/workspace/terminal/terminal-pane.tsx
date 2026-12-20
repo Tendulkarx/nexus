@@ -1,14 +1,18 @@
 import * as React from "react";
+import { createPortal } from "react-dom";
 import { Terminal } from "@xterm/xterm";
 import type { IDisposable } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon } from "@xterm/addon-search";
+import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
 import { ipc } from "@renderer/lib/ipc";
 import type { CommandSnippet, SessionInfo } from "@shared/ipc-contract";
+import { errorMessage } from "@shared/error-message";
 import { Text, Button, AlertDialog, Dialog, Input, Field, toast } from "@renderer/lib/ui";
 import { describeMacro, MacroRecorder, playMacro, type MacroStep } from "@shared/macros";
 import { cn } from "@renderer/lib/cn";
-import { TerminalIcon, RefreshCwIcon, ListIcon, RadioTowerIcon, XIcon, CircleIcon, SquareIcon } from "lucide-react";
+import { RefreshCwIcon, ListIcon, RadioTowerIcon, XIcon, CircleIcon, SquareIcon } from "lucide-react";
 import { SnippetLibraryDialog } from "./snippet-library-dialog";
 import {
   useBroadcastGroup,
@@ -23,15 +27,39 @@ import {
 import { parseOsc7Cwd } from "./osc7";
 import { reportRemoteCwd } from "@renderer/lib/remote-cwd-store";
 import { OB_DARK_THEME } from "./terminal-theme";
-import { attachHighlighter, compileRules, type CompiledRule } from "./highlighter";
+import { attachHighlighter, compileRules, type CompiledRule, type Highlighter } from "./highlighter";
+import { attachGpuRenderer, type GpuRenderer } from "./gpu-renderer";
+import { onTerminalData, onTerminalExit } from "./terminal-events";
 import { getPreferences, usePreferences } from "@renderer/lib/preferences";
 import { terminalFontStack, type AppPreferences } from "@shared/preferences";
+import { AckBatcher, TERMINAL_ACK_BATCH } from "@shared/flow-control";
+import { MENU_ACTIONS, MENU_ACTION_EVENT, type MenuActionEventDetail } from "@renderer/lib/menu-events";
+import { confirmLiveClose } from "@renderer/lib/session-prompts";
+import { RESET_TERMINAL_PROMPT } from "@renderer/lib/close-confirmation";
+import { shouldOpenLink } from "./terminal-links";
+import { buildTerminalMenu, commandFor, type TerminalMenuCommand } from "./terminal-context-menu";
+import { TerminalFindBar } from "./terminal-find-bar";
+import type { SplitDirection } from "./terminal-layout";
 
 interface TerminalPaneProps {
   session: SessionInfo;
+  paneId: string;
   isVisible: boolean;
-  /** Set when this pane is one of several splits: shows a close button that removes just this pane. */
-  onClose?: () => void;
+  /** The pane that last had focus in its tab: it takes ⌘F and shows its actions in the tab bar. */
+  isActivePane: boolean;
+  /** Split panes get a compact header (who, Broadcast, close); a lone pane has none. */
+  showHeader: boolean;
+  /** The terminal tab bar's action slot, given to the active pane of each tab; null otherwise. */
+  toolbarSlot: HTMLElement | null;
+  /** The close item's label ("Close Pane", "Close Tab"), or null when this pane can't close on its own. */
+  closeLabel: string | null;
+  /** Closes this pane (TerminalTabs asks first when its shell is running). */
+  onClose: () => void;
+  canSplitRight: boolean;
+  canSplitDown: boolean;
+  onSplit: (direction: SplitDirection) => void;
+  /** Reports whether this pane has a running shell, so closing its tab can ask first. */
+  onLiveChange: (paneId: string, live: boolean) => void;
 }
 
 function xtermOptions(t: AppPreferences["terminal"]) {
@@ -45,22 +73,60 @@ function xtermOptions(t: AppPreferences["terminal"]) {
   };
 }
 
-export function TerminalPane({ session, isVisible, onClose }: TerminalPaneProps) {
+/** ⌥⌘K: Clear Scrollback (⌘K stays the command palette). */
+function isClearScrollbackKey(e: KeyboardEvent): boolean {
+  return e.type === "keydown" && e.metaKey && e.altKey && !e.ctrlKey && !e.shiftKey && e.code === "KeyK";
+}
+
+async function pasteInto(term: Terminal) {
+  try {
+    const text = await navigator.clipboard.readText();
+    if (text) term.paste(text);
+  } catch {
+    // Clipboard read refused: fall back to the browser's own paste into xterm's textarea.
+    term.focus();
+    document.execCommand("paste");
+  }
+}
+
+export function TerminalPane({
+  session,
+  paneId,
+  isVisible,
+  isActivePane,
+  showHeader,
+  toolbarSlot,
+  closeLabel,
+  onClose,
+  canSplitRight,
+  canSplitDown,
+  onSplit,
+  onLiveChange,
+}: TerminalPaneProps) {
   const containerRef = React.useRef<HTMLDivElement>(null);
   const termRef = React.useRef<Terminal | null>(null);
   const fitAddonRef = React.useRef<FitAddon | null>(null);
   const terminalIdRef = React.useRef<string | null>(null);
   const offDataRef = React.useRef<(() => void) | null>(null);
   const offExitRef = React.useRef<(() => void) | null>(null);
+  const acksRef = React.useRef<AckBatcher | null>(null);
+  const gpuRef = React.useRef<GpuRenderer | null>(null);
+  const isVisibleRef = React.useRef(isVisible);
+  isVisibleRef.current = isVisible;
   const oscHandlerRef = React.useRef<IDisposable | null>(null);
-  const highlighterRef = React.useRef<ReturnType<typeof attachHighlighter> | null>(null);
+  const highlighterRef = React.useRef<Highlighter | null>(null);
   const highlightRef = React.useRef<{ enabled: boolean; rules: CompiledRule[] }>({ enabled: false, rules: [] });
+  const [search, setSearch] = React.useState<SearchAddon | null>(null);
   const [isClosed, setIsClosed] = React.useState(false);
   const [exitCode, setExitCode] = React.useState<number | null>(null);
+  /** Why terminal:open failed, shown in the pane with a Retry button. */
+  const [openError, setOpenError] = React.useState<string | null>(null);
   const [isInitializing, setIsInitializing] = React.useState(true);
   const [showSnippets, setShowSnippets] = React.useState(false);
   const [terminalId, setTerminalId] = React.useState<string | null>(null);
   const [confirmBroadcast, setConfirmBroadcast] = React.useState(false);
+  /** Find bar: open while non-zero; bumped by each ⌘F so an open bar refocuses its field. */
+  const [findSignal, setFindSignal] = React.useState(0);
   /** Set while recording a macro; terminal input is copied into it. */
   const recorderRef = React.useRef<MacroRecorder | null>(null);
   const [isRecording, setIsRecording] = React.useState(false);
@@ -72,38 +138,49 @@ export function TerminalPane({ session, isVisible, onClose }: TerminalPaneProps)
 
   const broadcastGroup = useBroadcastGroup();
   const isBroadcastMember = terminalId !== null && broadcastGroup.has(terminalId);
+  const isLive = terminalId !== null && !isClosed;
 
   const initTerminal = React.useCallback(async () => {
     const container = containerRef.current;
     if (!container) return;
 
-    // Clean up any previous instance
-    if (termRef.current) {
-      termRef.current.dispose();
-      termRef.current = null;
-    }
-    if (terminalIdRef.current) {
-      unregisterTerminal(terminalIdRef.current);
-      setTerminalId(null);
-    }
-    oscHandlerRef.current?.dispose();
-    oscHandlerRef.current = null;
-    highlighterRef.current?.dispose();
-    highlighterRef.current = null;
+    // Clean up any previous instance (Reset / Reopen / reconnect in place): its backend shell, routing and xterm.
+    teardown();
 
     // Font, cursor and scrollback come from Settings › Terminal (defaults: a Nerd Font, so prompt glyphs render).
     const term = new Terminal({
       ...xtermOptions(getPreferences().terminal),
       drawBoldTextInBrightColors: false,
       theme: OB_DARK_THEME,
-      // Decorations (highlight rules) are still behind xterm's proposed-API flag.
+      // Decorations (highlight rules, search matches) are still behind xterm's proposed-API flag.
       allowProposedApi: true,
     });
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
+    const searchAddon = new SearchAddon();
+    term.loadAddon(searchAddon);
+    // ⌘-click opens a link, so a plain click or drag still selects text.
+    term.loadAddon(
+      new WebLinksAddon(
+        (event, uri) => {
+          if (shouldOpenLink(event, uri)) window.open(uri);
+        },
+        {
+          hover: () => container.setAttribute("title", "⌘-click to open link"),
+          leave: () => container.removeAttribute("title"),
+        },
+      ),
+    );
+    term.attachCustomKeyEventHandler((e) => {
+      if (!isClearScrollbackKey(e)) return true;
+      term.clear();
+      return false;
+    });
 
     termRef.current = term;
     fitAddonRef.current = fitAddon;
+    setSearch(searchAddon);
+    setFindSignal(0);
 
     // OSC 7 (`ESC ]7;file://host/path ESC \`) is how shells report their cwd —
     // main/services/shell-integration.ts injects a hook that emits it on every
@@ -115,7 +192,10 @@ export function TerminalPane({ session, isVisible, onClose }: TerminalPaneProps)
     });
 
     term.open(container);
+    if (isVisibleRef.current) gpuRef.current = attachGpuRenderer(term);
     highlighterRef.current = attachHighlighter(term, () => highlightRef.current);
+    highlighterRef.current.setVisible(isVisibleRef.current);
+    // Copy on select only when Settings › Terminal turns it on (off by default).
     term.onSelectionChange(() => {
       if (!getPreferences().terminal.copyOnSelect) return;
       const selection = term.getSelection();
@@ -124,11 +204,11 @@ export function TerminalPane({ session, isVisible, onClose }: TerminalPaneProps)
     fitAddon.fit();
 
     const { cols, rows } = term;
-    console.log("[TerminalPane:open]", { sessionId: session.sessionId, cols, rows });
 
     setIsInitializing(true);
     setIsClosed(false);
     setExitCode(null);
+    setOpenError(null);
 
     try {
       const { terminalId: newTerminalId } = await ipc.terminal.open({
@@ -136,7 +216,6 @@ export function TerminalPane({ session, isVisible, onClose }: TerminalPaneProps)
         cols,
         rows,
       });
-      console.log("[TerminalPane:opened]", { terminalId: newTerminalId });
       // Unmounted (or re-initialised) while terminal:open was in flight — e.g.
       // StrictMode's double mount, or closing a tab right away. The cleanup
       // couldn't close this backend terminal because it didn't have its id
@@ -149,18 +228,17 @@ export function TerminalPane({ session, isVisible, onClose }: TerminalPaneProps)
       registerTerminal(newTerminalId);
       setTerminalId(newTerminalId);
 
-      // Subscribe to data events
-      offDataRef.current = ipc.terminal.onData(({ terminalId: tid, chunk }) => {
-        if (tid === newTerminalId) term.write(chunk);
+      // Output: ack each chunk once xterm has parsed it, so main can pause a flooding shell (shared/flow-control.ts).
+      const acks = new AckBatcher(TERMINAL_ACK_BATCH, (bytes) => ipc.terminal.ack({ terminalId: newTerminalId, bytes }));
+      acksRef.current = acks;
+      offDataRef.current = onTerminalData(newTerminalId, (chunk) => {
+        term.write(chunk, () => acks.add(chunk.length));
       });
 
-      offExitRef.current = ipc.terminal.onExit(({ terminalId: tid, code }) => {
-        if (tid === newTerminalId) {
-          console.log("[TerminalPane:exit]", { terminalId: newTerminalId, code });
-          setIsClosed(true);
-          setExitCode(code);
-          unregisterTerminal(newTerminalId);
-        }
+      offExitRef.current = onTerminalExit(newTerminalId, (code) => {
+        setIsClosed(true);
+        setExitCode(code);
+        unregisterTerminal(newTerminalId);
       });
 
       // Send user input, fanned out to the rest of the broadcast group when this terminal is a member
@@ -175,34 +253,50 @@ export function TerminalPane({ session, isVisible, onClose }: TerminalPaneProps)
 
       setIsInitializing(false);
     } catch (err) {
-      console.error("[TerminalPane:error]", err);
+      if (termRef.current !== term) return;
+      setOpenError(errorMessage(err));
       setIsInitializing(false);
       setIsClosed(true);
     }
   }, [session.sessionId]);
 
+  /** Closes the backend shell and disposes the xterm instance and everything attached to it. */
+  function teardown() {
+    offDataRef.current?.();
+    offDataRef.current = null;
+    offExitRef.current?.();
+    offExitRef.current = null;
+    acksRef.current?.dispose();
+    acksRef.current = null;
+    if (terminalIdRef.current) {
+      unregisterTerminal(terminalIdRef.current);
+      void ipc.terminal.close({ terminalId: terminalIdRef.current }).catch(() => {});
+      terminalIdRef.current = null;
+      setTerminalId(null);
+    }
+    oscHandlerRef.current?.dispose();
+    oscHandlerRef.current = null;
+    highlighterRef.current?.dispose();
+    highlighterRef.current = null;
+    gpuRef.current?.dispose();
+    gpuRef.current = null;
+    // Disposing the terminal disposes its addons (fit, search, links) too.
+    termRef.current?.dispose();
+    termRef.current = null;
+    setSearch(null);
+  }
+
+  // Open once per mounted pane, and again when a reconnect in place swaps the session under it:
+  // the pane, its tab and its split stay where they are and get a shell on the new session.
   React.useEffect(() => {
     void initTerminal();
+    return teardown;
+  }, [initTerminal]);
 
-    return () => {
-      // Cleanup on unmount
-      offDataRef.current?.();
-      offExitRef.current?.();
-      if (terminalIdRef.current) {
-        console.log("[TerminalPane:close]", { terminalId: terminalIdRef.current });
-        unregisterTerminal(terminalIdRef.current);
-        void ipc.terminal.close({ terminalId: terminalIdRef.current }).catch(() => {});
-        terminalIdRef.current = null;
-      }
-      termRef.current?.dispose();
-      termRef.current = null;
-      oscHandlerRef.current?.dispose();
-      oscHandlerRef.current = null;
-      highlighterRef.current?.dispose();
-      highlighterRef.current = null;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- init once per mounted instance; the parent keys each tab by session id so session.sessionId never changes for a given instance
-  }, []);
+  React.useEffect(() => {
+    onLiveChange(paneId, isLive);
+  }, [onLiveChange, paneId, isLive]);
+  React.useEffect(() => () => onLiveChange(paneId, false), [onLiveChange, paneId]);
 
   // ResizeObserver -> fit + resize
   React.useEffect(() => {
@@ -215,7 +309,6 @@ export function TerminalPane({ session, isVisible, onClose }: TerminalPaneProps)
       try {
         fitAddon.fit();
         const { cols, rows } = term;
-        console.log("[TerminalPane:resize]", { terminalId, cols, rows });
         void ipc.terminal.resize({ terminalId, cols, rows }).catch(() => {});
       } catch {
         // fit() can throw when terminal is disposed
@@ -226,7 +319,8 @@ export function TerminalPane({ session, isVisible, onClose }: TerminalPaneProps)
   }, []);
 
   // Apply Settings › Terminal changes to the open terminal, then refit (font size changes the grid).
-  const terminalPrefs = usePreferences().terminal;
+  // Slices compare structurally, so an unrelated preference change doesn't re-run these effects.
+  const terminalPrefs = usePreferences((p) => p.terminal);
   React.useEffect(() => {
     const term = termRef.current;
     if (!term) return;
@@ -241,22 +335,53 @@ export function TerminalPane({ session, isVisible, onClose }: TerminalPaneProps)
   }, [terminalPrefs]);
 
   // Settings › Highlighting: recompile and re-colour what's already on screen.
-  const highlightPrefs = usePreferences().highlight;
+  const highlightPrefs = usePreferences((p) => p.highlight);
   React.useEffect(() => {
     highlightRef.current = { enabled: highlightPrefs.enabled, rules: compileRules(highlightPrefs.rules) };
     highlighterRef.current?.refresh();
   }, [highlightPrefs]);
 
-  // Re-fit when tab becomes visible
+  // Shown: re-fit, take a WebGL context and catch up on highlighting. Hidden: give the context back
+  // (Chromium caps them per page) and stop scanning.
   React.useEffect(() => {
-    if (isVisible && fitAddonRef.current && termRef.current) {
-      try {
-        fitAddonRef.current.fit();
-      } catch {
-        // ignore
-      }
+    const term = termRef.current;
+    if (!term) return;
+    highlighterRef.current?.setVisible(isVisible);
+    if (!isVisible) {
+      gpuRef.current?.dispose();
+      gpuRef.current = null;
+      return;
+    }
+    if (!gpuRef.current) gpuRef.current = attachGpuRenderer(term);
+    try {
+      fitAddonRef.current?.fit();
+      const id = terminalIdRef.current;
+      if (id) void ipc.terminal.resize({ terminalId: id, cols: term.cols, rows: term.rows }).catch(() => {});
+    } catch {
+      // fit() can throw while disposed
     }
   }, [isVisible]);
+
+  // Edit › Find… (⌘F): only the focused pane of the terminal that's on screen. When a session's
+  // file browser is showing instead, this pane isn't visible and the files view handles it.
+  React.useEffect(() => {
+    if (!isVisible || !isActivePane) return;
+    const handler = (e: Event) => {
+      if ((e as CustomEvent<MenuActionEventDetail>).detail.action === MENU_ACTIONS.find) openFind();
+    };
+    window.addEventListener(MENU_ACTION_EVENT, handler);
+    return () => window.removeEventListener(MENU_ACTION_EVENT, handler);
+  }, [isVisible, isActivePane]);
+
+  function openFind() {
+    if (!termRef.current) return;
+    setFindSignal((n) => n + 1);
+  }
+
+  function closeFind() {
+    setFindSignal(0);
+    termRef.current?.focus();
+  }
 
   function toggleRecording() {
     if (!recorderRef.current) {
@@ -290,11 +415,11 @@ export function TerminalPane({ session, isVisible, onClose }: TerminalPaneProps)
       toast.success(`Saved macro "${macroName.trim()}". Run it from the snippets list.`);
       setUnsavedMacro(null);
     } catch (err) {
-      toast.error(`Couldn't save the macro: ${err instanceof Error ? err.message : err}`);
+      toast.error(`Couldn't save the macro: ${errorMessage(err)}`);
     }
   }
 
-  /** Runs a snippet or macro as if typed here: into every terminal in the multi-exec group when this one is in it. */
+  /** Runs a snippet or macro as if typed here: into every terminal in the broadcast group when this one is in it. */
   function runSnippet(snippet: CommandSnippet) {
     const id = terminalIdRef.current;
     if (!id) return;
@@ -333,119 +458,227 @@ export function TerminalPane({ session, isVisible, onClose }: TerminalPaneProps)
     joinBroadcastGroup(terminalId);
   }
 
+  /** Reset: a fresh shell in this pane. Asks first while one is running (Settings › Sessions). */
+  async function requestReset() {
+    if (isLive && !(await confirmLiveClose(RESET_TERMINAL_PROMPT))) return;
+    void initTerminal();
+  }
+
+  function runMenuCommand(command: TerminalMenuCommand | null) {
+    const term = termRef.current;
+    if (!command || !term) return;
+    switch (command) {
+      case "copy":
+        void navigator.clipboard.writeText(term.getSelection()).catch(() => {});
+        break;
+      case "paste":
+        void pasteInto(term);
+        break;
+      case "selectAll":
+        term.selectAll();
+        break;
+      case "clearScrollback":
+        term.clear();
+        break;
+      case "find":
+        openFind();
+        return;
+      case "splitRight":
+        onSplit("horizontal");
+        return;
+      case "splitDown":
+        onSplit("vertical");
+        return;
+      case "toggleBroadcast":
+        handleToggleBroadcast();
+        break;
+      case "toggleRecording":
+        toggleRecording();
+        break;
+      case "snippets":
+        setShowSnippets(true);
+        return;
+      case "reset":
+        void requestReset();
+        return;
+      case "close":
+        onClose();
+        return;
+    }
+    term.focus();
+  }
+
+  async function openContextMenu(e: React.MouseEvent) {
+    e.preventDefault();
+    const term = termRef.current;
+    if (!term) return;
+    const menu = buildTerminalMenu({
+      hasSelection: term.hasSelection(),
+      isLive,
+      canSplitRight,
+      canSplitDown,
+      broadcasting: isBroadcastMember,
+      recording: isRecording,
+      closeLabel,
+    });
+    const { commandId } = await window.nexusAPI.Menu.popup({ items: menu.items });
+    runMenuCommand(commandFor(menu, commandId));
+  }
+
+  /** Status and actions for this pane, shown in the terminal tab bar while this pane has focus. */
+  const actions = (
+    <>
+      {isRecording && (
+        <Text variant="small" className="text-support-red font-medium" role="status">
+          Recording macro
+        </Text>
+      )}
+      {playingMacro && (
+        <>
+          <Text variant="small" color="secondary" role="status">
+            Playing {playingMacro}
+          </Text>
+          <Button variant="transparent" size="small" onClick={() => playbackRef.current?.abort()}>
+            Stop
+          </Button>
+        </>
+      )}
+      {isBroadcastMember && !showHeader && (
+        <Text variant="small" className="text-support-yellow font-medium" role="status">
+          Broadcast · {broadcastGroup.size}
+        </Text>
+      )}
+      {isLive && (
+        <Button
+          variant="transparent"
+          size="small"
+          iconOnly
+          className={cn("size-6", isBroadcastMember && "bg-support-yellow/20 hover:bg-support-yellow/30")}
+          onClick={handleToggleBroadcast}
+          aria-label={isBroadcastMember ? "Stop broadcasting input" : "Broadcast input"}
+          aria-pressed={isBroadcastMember}
+          title={
+            isBroadcastMember
+              ? "Stop broadcasting input"
+              : "Broadcast input: typing here also goes to every terminal in the group"
+          }
+        >
+          <RadioTowerIcon className={cn("size-3.5", isBroadcastMember ? "text-support-yellow" : "text-tertiary")} />
+        </Button>
+      )}
+      {isLive && (
+        <Button
+          variant="transparent"
+          size="small"
+          iconOnly
+          className="size-6"
+          onClick={toggleRecording}
+          aria-label={isRecording ? "Stop recording macro" : "Record a macro"}
+          aria-pressed={isRecording}
+          title={isRecording ? "Stop recording" : "Record a macro: everything you type until you stop"}
+        >
+          {isRecording ? (
+            <SquareIcon className="size-3.5 fill-support-red text-support-red" />
+          ) : (
+            <CircleIcon className="size-3.5 text-tertiary" />
+          )}
+        </Button>
+      )}
+      {isLive && (
+        <Button
+          variant="transparent"
+          size="small"
+          iconOnly
+          className="size-6"
+          onClick={() => setShowSnippets(true)}
+          aria-label="Run a snippet or macro"
+          title="Run a snippet or macro"
+        >
+          <ListIcon className="size-3.5 text-tertiary" />
+        </Button>
+      )}
+      {isLive && (
+        <Button
+          variant="transparent"
+          size="small"
+          iconOnly
+          className="size-6"
+          onClick={() => void requestReset()}
+          aria-label="Reset terminal"
+          title="Reset terminal"
+        >
+          <RefreshCwIcon className="size-3.5 text-tertiary" />
+        </Button>
+      )}
+    </>
+  );
+
   return (
     <div
       className={cn(
         "terminal-surface h-full flex flex-col",
-        isBroadcastMember && "ring-2 ring-inset ring-yellow-500/70",
+        isBroadcastMember && "ring-2 ring-inset ring-support-yellow/70",
       )}
     >
-      <div className="flex items-center gap-2 px-3 py-1.5 border-b border-separator shrink-0">
-        <TerminalIcon className="size-3.5 text-tertiary" />
-        <Text variant="small" color="secondary" className="flex-1">
-          {session.username ? `${session.username}@` : ""}
-          {session.host}
-        </Text>
-        {isRecording && (
-          <Text variant="small" className="text-support-red font-medium" role="status">
-            Recording macro
-          </Text>
-        )}
-        {playingMacro && (
-          <>
-            <Text variant="small" color="secondary" role="status">
-              Playing {playingMacro}
-            </Text>
-            <Button variant="transparent" size="small" onClick={() => playbackRef.current?.abort()}>
-              Stop
-            </Button>
-          </>
-        )}
-        {isBroadcastMember && (
-          <Text variant="small" className="text-yellow-500 font-medium">
-            Broadcasting to {broadcastGroup.size}
-          </Text>
-        )}
-        {!isClosed && terminalId && (
-          <Button
-            variant="transparent"
-            size="small"
-            iconOnly
-            onClick={handleToggleBroadcast}
-            aria-label={isBroadcastMember ? "Leave broadcast group" : "Join broadcast group"}
-            aria-pressed={isBroadcastMember}
-            className={isBroadcastMember ? "bg-yellow-500/20 hover:bg-yellow-500/30" : undefined}
-          >
-            <RadioTowerIcon className={cn("size-3.5", isBroadcastMember ? "text-yellow-500" : "text-tertiary")} />
-          </Button>
-        )}
-        {!isClosed && !isInitializing && (
-          <Button
-            variant="transparent"
-            size="small"
-            iconOnly
-            onClick={toggleRecording}
-            aria-label={isRecording ? "Stop recording macro" : "Record a macro"}
-            aria-pressed={isRecording}
-            title={isRecording ? "Stop recording" : "Record a macro: everything you type until you stop"}
-          >
-            {isRecording ? (
-              <SquareIcon className="size-3.5 fill-support-red text-support-red" />
-            ) : (
-              <CircleIcon className="size-3.5 text-tertiary" />
-            )}
-          </Button>
-        )}
-        {!isClosed && !isInitializing && (
-          <Button
-            variant="transparent"
-            size="small"
-            iconOnly
-            onClick={() => setShowSnippets(true)}
-            aria-label="Run a snippet or macro"
-          >
-            <ListIcon className="size-3.5 text-tertiary" />
-          </Button>
-        )}
-        {!isClosed && (
-          <Button
-            variant="transparent"
-            size="small"
-            iconOnly
-            onClick={() => void initTerminal()}
-            aria-label="Reset terminal"
-          >
-            <RefreshCwIcon className="size-3.5 text-tertiary" />
-          </Button>
-        )}
-        {onClose && (
-          <Button variant="transparent" size="small" iconOnly onClick={onClose} aria-label="Close pane">
-            <XIcon className="size-3.5 text-tertiary" />
-          </Button>
-        )}
-      </div>
+      {toolbarSlot && createPortal(actions, toolbarSlot)}
 
-      <div className="flex-1 relative min-h-0">
+      {showHeader && (
+        <div className="flex items-center gap-1.5 h-6 pl-2.5 pr-1 border-b border-separator shrink-0">
+          <Text variant="small" color="tertiary" className="flex-1 truncate text-[11px]">
+            {session.username ? `${session.username}@` : ""}
+            {session.host || session.name}
+          </Text>
+          {isBroadcastMember && (
+            <Text variant="small" className="text-support-yellow font-medium text-[11px]" role="status">
+              Broadcast · {broadcastGroup.size}
+            </Text>
+          )}
+          {closeLabel && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label={closeLabel}
+              title={closeLabel}
+              className="flex size-5 items-center justify-center rounded text-tertiary hover:bg-control-subtle hover:text-primary"
+            >
+              <XIcon className="size-3" />
+            </button>
+          )}
+        </div>
+      )}
+
+      <div className="flex-1 relative min-h-0" onContextMenu={(e) => void openContextMenu(e)}>
         <div ref={containerRef} className="absolute inset-0 p-2" />
+
+        {findSignal > 0 && search && <TerminalFindBar search={search} focusSignal={findSignal} onClose={closeFind} />}
 
         {isInitializing && (
           <div className="absolute inset-0 flex items-center justify-center bg-[var(--bg)]">
             <Text variant="small" color="tertiary">
-              Connecting...
+              Connecting…
             </Text>
           </div>
         )}
 
         {isClosed && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[var(--bg)]/90">
-            <Text color="secondary">Terminal closed{exitCode !== null ? ` (exit ${exitCode})` : ""}</Text>
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center bg-[var(--bg)]/90">
+            {openError ? (
+              <>
+                <Text color="secondary">Couldn't open a terminal</Text>
+                <Text variant="small" color="tertiary" className="max-w-md select-text break-words">
+                  {openError}
+                </Text>
+              </>
+            ) : (
+              <Text color="secondary">Terminal closed{exitCode !== null ? ` (exit ${exitCode})` : ""}</Text>
+            )}
             <div className="flex gap-2">
               <Button variant="filled" size="small" onClick={() => void initTerminal()}>
-                Reconnect
+                {openError ? "Retry" : "Reopen"}
               </Button>
-              {onClose && (
+              {closeLabel && (
                 <Button variant="transparent" size="small" onClick={onClose}>
-                  Close pane
+                  {closeLabel}
                 </Button>
               )}
             </div>
@@ -493,9 +726,9 @@ export function TerminalPane({ session, isVisible, onClose }: TerminalPaneProps)
       <AlertDialog
         open={confirmBroadcast}
         onOpenChange={setConfirmBroadcast}
-        title="Enable broadcast mode?"
+        title="Broadcast input from this terminal?"
         description="Everything you type here will be sent to every other terminal in the broadcast group too, including tabs on different servers. Double-check which servers are in the group before running anything destructive."
-        confirmLabel="Enable broadcast"
+        confirmLabel="Broadcast"
         confirmVariant="destructive"
         onConfirm={() => {
           acknowledgeBroadcastWarning();

@@ -9,3 +9,7 @@ export * from "./toast";
 export * from "./tooltip";
 export * from "./error-boundary";
 export * from "./layout";
+export * from "./switch";
+export * from "./segmented-control";
+export * from "./error-state";
+export * from "./protocol-badge";

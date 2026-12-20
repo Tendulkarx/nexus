@@ -12,6 +12,7 @@ import { cn } from "@renderer/lib/cn";
 import {
   AlertDialog,
   Button,
+  Checkbox,
   Dialog,
   Field as FormField,
   Input,
@@ -20,6 +21,7 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
+  Textarea,
   toast,
 } from "@renderer/lib/ui";
 import { ipc } from "@renderer/lib/ipc";
@@ -115,12 +117,13 @@ function JobDialog({
           )}
         </p>
         <FormField label="Command" description="Runs under /bin/sh with a minimal PATH, so use full paths.">
-          <textarea
+          <Textarea
+            mono
+            spellCheck={false}
             value={command}
             onChange={(e) => setCommand(e.target.value)}
             rows={3}
             placeholder="/usr/local/bin/backup.sh >> /var/log/backup.log 2>&1"
-            className="w-full rounded-medium border border-field bg-transparent px-2.5 py-1.5 text-sm outline-none transition-colors focus:border-accent focus:ring-1 focus:ring-accent/40 placeholder:text-tertiary font-mono"
           />
         </FormField>
         <div className="flex justify-end gap-2">
@@ -136,14 +139,22 @@ function JobDialog({
   );
 }
 
-export function CronTool() {
+export function CronTool({ isVisible = true }: { isVisible?: boolean }) {
   const sessions = useQuery({
     queryKey: ["sessions-for-cron"],
     queryFn: () => ipc.session.list(),
     // Connections open and close while the tab is up; a closed one can't be saved to.
-    refetchInterval: 5000,
-    refetchOnWindowFocus: true,
+    // Polled only while this tab is in front; showing it again refetches if stale.
+    refetchInterval: isVisible ? 5000 : false,
+    refetchOnWindowFocus: isVisible,
+    staleTime: 5000,
   });
+  const wasVisible = React.useRef(isVisible);
+  React.useEffect(() => {
+    if (isVisible && !wasVisible.current) void sessions.refetch();
+    wasVisible.current = isVisible;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- refetch when the tab comes back to the front only
+  }, [isVisible]);
   const sshSessions = (sessions.data ?? []).filter((s) => s.protocol === "ssh" || s.protocol === "sftp");
 
   const [targetId, setTargetId] = React.useState<string | null>(null);
@@ -303,10 +314,9 @@ export function CronTool() {
                     className={cn("border-b border-separator last:border-b-0 align-top", !job.enabled && "opacity-60")}
                   >
                     <td className="px-5 py-2">
-                      <input
-                        type="checkbox"
+                      <Checkbox
                         checked={job.enabled}
-                        onChange={(e) => setLines(updateJob(lines, job.id, { enabled: e.target.checked }))}
+                        onCheckedChange={(v) => setLines(updateJob(lines, job.id, { enabled: v === true }))}
                         aria-label={`${job.enabled ? "Switch off" : "Switch on"} ${job.command}`}
                       />
                     </td>
@@ -395,8 +405,7 @@ export function CronTool() {
         size="large"
       >
         <pre
-          className="terminal-surface m-4 max-h-[60vh] overflow-auto rounded-medium p-3 font-mono text-xs"
-          style={{ color: "#f8f8f2" }}
+          className="terminal-surface m-4 max-h-[60vh] overflow-auto rounded-medium p-3 font-mono text-xs text-primary"
         >
           {text || "(empty)"}
         </pre>

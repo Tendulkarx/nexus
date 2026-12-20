@@ -96,6 +96,15 @@ export class TelnetChannel extends EventEmitter implements TerminalChannel {
     this.socket.end();
     this.socket.destroy();
   }
+
+  /** Flow control: stop reading the socket so TCP pushes back on the server. */
+  pause(): void {
+    if (!this.closed) this.socket.pause();
+  }
+
+  resume(): void {
+    if (!this.closed) this.socket.resume();
+  }
 }
 
 export class TelnetSession implements TerminalCapableSession {

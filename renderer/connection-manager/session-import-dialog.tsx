@@ -9,7 +9,8 @@
  */
 import * as React from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { Dialog, Checkbox, Text, toast } from "@renderer/lib/ui";
+import { Dialog, Checkbox, ErrorState, Text, toast } from "@renderer/lib/ui";
+import { errorMessage } from "@shared/error-message";
 import { ipc } from "@renderer/lib/ipc";
 import type { ConnectionInput, ConnectionProfileDTO, Folder, IniSession } from "@shared/ipc-contract";
 
@@ -133,7 +134,7 @@ export function SessionImportDialog({ path, onClose }: SessionImportDialogProps)
       onClose();
       toast.success(`Imported ${imported} session${imported === 1 ? "" : "s"}`);
     },
-    onError: (err: Error) => toast.error(err.message),
+    onError: (err) => toast.error("Couldn't import the sessions", { description: errorMessage(err) }),
   });
 
   function toggle(key: string) {
@@ -153,20 +154,21 @@ export function SessionImportDialog({ path, onClose }: SessionImportDialogProps)
       onOpenChange={(open) => !open && onClose()}
       title={`Import from ${fileName}`}
       size="medium"
-      confirmLabel={importMutation.isPending ? "Importing..." : `Import ${selected.size || ""} Selected`}
+      confirmLabel={importMutation.isPending ? "Importing…" : `Import ${selected.size || ""} Selected`}
       confirmDisabled={selected.size === 0 || importMutation.isPending}
       onConfirm={() => importMutation.mutate()}
     >
       {parseQuery.isPending ? (
         <div className="p-4">
-          <Text color="secondary">Reading {fileName}...</Text>
+          <Text color="secondary">Reading {fileName}…</Text>
         </div>
       ) : parseQuery.isError ? (
-        <div className="p-4">
-          <Text color="secondary">
-            Couldn&apos;t read {fileName}: {parseQuery.error.message}
-          </Text>
-        </div>
+        <ErrorState
+          placement="top"
+          title={`Couldn't read ${fileName}`}
+          detail={errorMessage(parseQuery.error)}
+          onRetry={() => void parseQuery.refetch()}
+        />
       ) : sessions.length === 0 ? (
         <div className="p-4">
           <Text color="secondary">No saved sessions found. Choose a session .ini file or a .mxtsessions export.</Text>

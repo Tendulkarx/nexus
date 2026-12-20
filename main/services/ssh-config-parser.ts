@@ -7,6 +7,8 @@
  */
 import { homedir } from "os";
 
+import type { AuthType } from "@shared/ipc-contract";
+
 export interface ParsedSshHost {
   alias: string;
   hostName?: string;
@@ -15,6 +17,20 @@ export interface ParsedSshHost {
   /** Absolute path, tilde-expanded against homeDir. */
   identityFile?: string;
   proxyJump?: string;
+  /** IdentityAgent as written (a socket path, SSH_AUTH_SOCK, or "none"). */
+  identityAgent?: string;
+}
+
+/**
+ * The sign-in to preselect for an imported host, conservatively: "agent" when
+ * the host names an agent (IdentityAgent, other than "none"); "key" when it
+ * names a key file; "agent" when it names neither and an agent is running
+ * (ssh would try the agent's keys first); otherwise "password".
+ */
+export function suggestAuthType(host: ParsedSshHost, agentRunning: boolean): AuthType {
+  if (host.identityAgent && host.identityAgent.toLowerCase() !== "none") return "agent";
+  if (host.identityFile) return "key";
+  return agentRunning && host.identityAgent?.toLowerCase() !== "none" ? "agent" : "password";
 }
 
 function expandHome(path: string, homeDir: string): string {
@@ -82,6 +98,9 @@ export function parseSshConfig(contents: string, homeDir: string = homedir()): P
           break;
         case "proxyjump":
           host.proxyJump = value;
+          break;
+        case "identityagent":
+          host.identityAgent = value;
           break;
       }
     }

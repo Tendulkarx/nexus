@@ -1,7 +1,8 @@
 /**
- * Manages per-session SSH port-forwarding rules: local (-L) and remote (-R)
- * TCP forwards over an already-open SshSession. Dynamic (-D / SOCKS) forwarding
- * is not implemented yet — start() rejects it and the renderer doesn't offer it.
+ * Manages per-session SSH port-forwarding rules over an already-open
+ * SshSession: local (-L) and remote (-R) TCP forwards, and dynamic (-D)
+ * forwards — a local SOCKS5 proxy (socks5.ts parses its handshake) that opens
+ * each requested destination with forwardOut.
  */
 import * as net from "net";
 import { randomUUID } from "crypto";
@@ -10,11 +11,25 @@ import { logger } from "../logger.js";
 
 import { emitToRenderer } from "./ipc-emitter.js";
 import { sessionManager } from "./session-manager.js";
+import { buildReply, parseGreeting, parseRequest, Reply, replyForForwardError } from "./socks5.js";
 import type { SshSession } from "./sessions/ssh-session.js";
 
 import { IPC } from "../../renderer/shared/ipc-contract.js";
 import type { PortForwardRule, PortForwardStartRequest, PortForwardUpdateEvent } from "@shared/ipc-contract";
 import type { AcceptConnection, ClientChannel, RejectConnection, TcpConnectionDetails } from "ssh2";
+
+/** A client that hasn't finished its SOCKS handshake by then is dropped. */
+const SOCKS_HANDSHAKE_TIMEOUT_MS = 30_000;
+
+export interface StartOptions {
+  /**
+   * Keep a forward that failed to start in the list, in state "error" with
+   * the reason (and announce it with portForward:update), instead of only
+   * throwing. Used for saved tunnels started automatically, where no caller
+   * is waiting to show the error.
+   */
+  keepOnError?: boolean;
+}
 
 interface ManagedForward {
   rule: PortForwardRule;
@@ -25,8 +40,7 @@ interface ManagedForward {
 export class PortForwardManager {
   private forwards = new Map<string, ManagedForward>();
 
-  async start(request: PortForwardStartRequest): Promise<PortForwardRule> {
-    const session = sessionManager.getSsh(request.sessionId);
+  async start(request: PortForwardStartRequest, options: StartOptions = {}): Promise<PortForwardRule> {
     const rule: PortForwardRule = {
       id: randomUUID(),
       sessionId: request.sessionId,
@@ -42,17 +56,36 @@ export class PortForwardManager {
       bytesOut: 0,
     };
 
+    // No session (or not an SSH one) is always an error: there is nothing to keep a failed rule for.
+    const session = sessionManager.getSsh(request.sessionId);
     let cleanup: () => Promise<void>;
-    if (request.type === "local") {
-      cleanup = await this.startLocal(session, rule);
-    } else if (request.type === "remote") {
-      cleanup = await this.startRemote(session, rule);
-    } else {
-      throw new Error("Dynamic (SOCKS) port forwarding is not implemented yet");
+    try {
+      if (request.type === "local") {
+        cleanup = await this.startLocal(session, rule);
+      } else if (request.type === "remote") {
+        cleanup = await this.startRemote(session, rule);
+      } else {
+        cleanup = await this.startDynamic(session, rule);
+      }
+    } catch (err) {
+      if (!options.keepOnError) throw err;
+      rule.state = "error";
+      rule.error = err instanceof Error ? err.message : String(err);
+      this.forwards.set(rule.id, { rule, cleanup: async () => undefined });
+      this.emitUpdate(rule);
+      logger.warn("port-forward", "Forward failed to start", { id: rule.id, type: rule.type, error: rule.error });
+      return rule;
+    }
+
+    // The session ended while this was starting (its teardown already ran): don't leave a listener behind.
+    if (!sessionManager.has(request.sessionId)) {
+      await cleanup().catch(() => undefined);
+      throw new Error("The session closed before the forward started");
     }
 
     rule.state = "listening";
     this.forwards.set(rule.id, { rule, cleanup });
+    this.emitUpdate(rule);
     logger.info("port-forward", "Started forward", { id: rule.id, type: rule.type, sessionId: rule.sessionId });
     return rule;
   }
@@ -97,7 +130,14 @@ export class PortForwardManager {
     const dstHost = rule.dstHost;
     const dstPort = rule.dstPort;
 
+    // server.close() only calls back once every accepted connection has
+    // ended, and tunnelled connections stay open until a side hangs up — so
+    // without destroying them, stopping a forward (and session:disconnect,
+    // which awaits it) could hang indefinitely.
+    const sockets = new Set<net.Socket>();
     const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.once("close", () => sockets.delete(socket));
       session
         .forwardOut(rule.srcHost, rule.srcPort, dstHost, dstPort)
         .then((channel) => this.pipe(rule, channel, socket))
@@ -107,7 +147,101 @@ export class PortForwardManager {
         });
     });
 
-    await new Promise<void>((resolve, reject) => {
+    await this.listen(server, rule);
+
+    return () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        for (const socket of sockets) socket.destroy();
+        sockets.clear();
+      });
+  }
+
+  /**
+   * A SOCKS5 proxy on srcHost:srcPort. Each client says where it wants to go
+   * (socks5.ts); that destination is opened with forwardOut through the
+   * session and the two are piped like a local forward.
+   */
+  private async startDynamic(session: SshSession, rule: PortForwardRule): Promise<() => Promise<void>> {
+    // As for local forwards: server.close() waits for every connection, so stop() destroys them.
+    const sockets = new Set<net.Socket>();
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.once("close", () => sockets.delete(socket));
+      socket.on("error", () => socket.destroy());
+      this.handleSocksClient(session, rule, socket);
+    });
+    await this.listen(server, rule);
+    return () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        for (const socket of sockets) socket.destroy();
+        sockets.clear();
+      });
+  }
+
+  private handleSocksClient(session: SshSession, rule: PortForwardRule, socket: net.Socket): void {
+    let buffer = Buffer.alloc(0);
+    let stage: "greeting" | "request" = "greeting";
+    const timer = setTimeout(() => socket.destroy(), SOCKS_HANDSHAKE_TIMEOUT_MS);
+    socket.once("close", () => clearTimeout(timer));
+
+    const refuse = (reply: Buffer | null, reason: string) => {
+      clearTimeout(timer);
+      socket.removeListener("data", onData);
+      logger.warn("port-forward", "SOCKS client refused", { id: rule.id, reason });
+      if (reply) socket.end(reply);
+      else socket.destroy();
+    };
+
+    const onData = (chunk: Buffer) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      if (stage === "greeting") {
+        const greeting = parseGreeting(buffer);
+        if (greeting.status === "incomplete") return;
+        if (greeting.status === "error") return refuse(greeting.reply, greeting.reason);
+        socket.write(greeting.reply);
+        buffer = buffer.subarray(greeting.consumed);
+        stage = "request";
+      }
+      const request = parseRequest(buffer);
+      if (request.status === "incomplete") return;
+      if (request.status === "error") return refuse(request.reply, request.reason);
+
+      // Anything after the request (a client that doesn't wait for the reply) goes through once connected.
+      const early = buffer.subarray(request.consumed);
+      clearTimeout(timer);
+      socket.removeListener("data", onData);
+      socket.pause();
+      session
+        .forwardOut(socket.remoteAddress ?? "127.0.0.1", socket.remotePort ?? 0, request.host, request.port)
+        .then((channel) => {
+          if (socket.destroyed) {
+            channel.destroy();
+            return;
+          }
+          socket.write(buildReply(Reply.succeeded));
+          if (early.length > 0) {
+            rule.bytesOut += early.length;
+            channel.write(early);
+          }
+          this.pipe(rule, channel, socket);
+        })
+        .catch((err) => {
+          logger.warn("port-forward", "SOCKS destination couldn't be opened", {
+            id: rule.id,
+            host: request.host,
+            port: request.port,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          if (!socket.destroyed) socket.end(buildReply(replyForForwardError(err)));
+        });
+    };
+    socket.on("data", onData);
+  }
+
+  private listen(server: net.Server, rule: PortForwardRule): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(rule.srcPort, rule.srcHost, () => {
         server.removeListener("error", reject);
@@ -117,8 +251,6 @@ export class PortForwardManager {
         resolve();
       });
     });
-
-    return () => new Promise<void>((resolve) => server.close(() => resolve()));
   }
 
   private async startRemote(session: SshSession, rule: PortForwardRule): Promise<() => Promise<void>> {
@@ -128,6 +260,7 @@ export class PortForwardManager {
     const dstHost = rule.dstHost;
     const dstPort = rule.dstPort;
 
+    const remoteSockets = new Set<net.Socket>();
     const boundPort = await session.forwardIn(rule.srcHost, rule.srcPort);
     rule.srcPort = boundPort || rule.srcPort;
 
@@ -142,6 +275,8 @@ export class PortForwardManager {
       }
       const channel = accept();
       const socket = net.connect(dstPort, dstHost);
+      remoteSockets.add(socket);
+      socket.once("close", () => remoteSockets.delete(socket));
       socket.once("error", () => channel.close());
       channel.once("error", () => socket.destroy());
       this.pipe(rule, channel, socket);
@@ -150,6 +285,9 @@ export class PortForwardManager {
 
     return async () => {
       unsubscribe();
+      // Destroying the local end also closes its SSH channel (see pipe()).
+      for (const socket of remoteSockets) socket.destroy();
+      remoteSockets.clear();
       await session.unforwardIn(rule.srcHost, rule.srcPort).catch(() => undefined);
     };
   }
