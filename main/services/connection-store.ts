@@ -39,9 +39,37 @@ function toDTO(profile: ConnectionProfile): ConnectionProfileDTO {
 
 export class ConnectionStore {
   private store = new DataStore<ConnectionFile>("connections.json", DEFAULT_FILE);
+  private deleteListeners = new Set<(ids: string[]) => void>();
+
+  /** Called with the ids of profiles that were deleted, here or by connection sync (saved tunnels go with them). */
+  onProfilesDeleted(listener: (ids: string[]) => void): () => void {
+    this.deleteListeners.add(listener);
+    return () => this.deleteListeners.delete(listener);
+  }
+
+  private announceDeleted(ids: string[]): void {
+    if (ids.length === 0) return;
+    for (const listener of this.deleteListeners) {
+      try {
+        listener(ids);
+      } catch {
+        // A listener's failure mustn't undo or block the delete.
+      }
+    }
+  }
 
   private async data(): Promise<ConnectionFile> {
     return this.store.load();
+  }
+
+  /**
+   * Backend-only: true when connections.json was unreadable at launch and this
+   * store started empty (the bad file was kept aside — see data-store.ts).
+   * Connection sync must not read that emptiness as "every profile was deleted".
+   */
+  async wasRecoveredFromCorruption(): Promise<boolean> {
+    await this.store.load();
+    return this.store.recovered !== null;
   }
 
   async list(): Promise<ConnectionsListResult> {
@@ -150,8 +178,10 @@ export class ConnectionStore {
 
   async delete(id: string): Promise<void> {
     const data = await this.data();
+    const before = data.profiles.length;
     data.profiles = data.profiles.filter((p) => p.id !== id);
     await this.store.save(data);
+    if (data.profiles.length < before) this.announceDeleted([id]);
   }
 
   /** Backend-only: full profiles/folders including encrypted secrets, for connection-sync-service to build its local view. */
@@ -179,8 +209,10 @@ export class ConnectionStore {
       return;
     }
     const data = await this.data();
+    const deleted: string[] = [];
     if (changes.deleteProfileIds.length > 0) {
       const deleteIds = new Set(changes.deleteProfileIds);
+      for (const p of data.profiles) if (deleteIds.has(p.id)) deleted.push(p.id);
       data.profiles = data.profiles.filter((p) => !deleteIds.has(p.id));
     }
     for (const profile of changes.upsertProfiles) {
@@ -194,10 +226,27 @@ export class ConnectionStore {
       else data.folders[idx] = folder;
     }
     await this.store.save(data);
+    this.announceDeleted(deleted);
   }
 
   async moveToFolder(id: string, folderId: string | null): Promise<ConnectionProfileDTO> {
     return this.update(id, { folderId });
+  }
+
+  /**
+   * Backend-only: saves a password the user typed at a sign-in prompt and
+   * asked to remember, as the profile's secret or its jump host's. Only for
+   * password sign-in (for a key profile the secret is the key's passphrase).
+   */
+  async rememberPassword(id: string, role: "target" | "jump", password: string): Promise<void> {
+    const data = await this.data();
+    const profile = data.profiles.find((p) => p.id === id);
+    if (!profile) return;
+    const holder = role === "jump" ? profile.jumpHost : profile;
+    if (!holder || holder.authType !== "password") return;
+    holder.secret = await credentialVault.encrypt(password);
+    profile.updatedAt = Date.now();
+    await this.store.save(data);
   }
 
   /** Backend-only: records a successful session:connect. Not part of ConnectionInput — never user-editable. */

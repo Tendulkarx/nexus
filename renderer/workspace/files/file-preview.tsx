@@ -1,9 +1,10 @@
-import * as React from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Dialog, ScrollArea, Text } from "@renderer/lib/ui";
-import { Loader2Icon, FileIcon } from "lucide-react";
+import { Button, ScrollArea, Text } from "@renderer/lib/ui";
+import { Loader2Icon, FileIcon, AlertCircleIcon } from "lucide-react";
 import { ipc } from "@renderer/lib/ipc";
+import { friendlyFsError } from "@shared/error-message";
 import type { FsEntry } from "@shared/ipc-contract";
+import { PaneDialog, PaneDialogClose } from "./pane-dialog";
 
 interface FilePreviewProps {
   mode: "local" | "remote";
@@ -12,7 +13,10 @@ interface FilePreviewProps {
   onClose: () => void;
 }
 
-/** Quick Look-style read-only preview of a text file's contents. */
+/**
+ * Quick Look-style read-only preview of a text file's contents. One way out:
+ * Done, which has focus, so Space (the key that opened it) closes it again.
+ */
 export function FilePreview({ mode, sessionId, entry, onClose }: FilePreviewProps) {
   const query = useQuery({
     queryKey: ["preview", mode, sessionId, entry.path],
@@ -24,44 +28,49 @@ export function FilePreview({ mode, sessionId, entry, onClose }: FilePreviewProp
     staleTime: 0,
   });
 
-  React.useEffect(() => {
-    console.log("[FilePreview:open]", { mode, path: entry.path });
-  }, [mode, entry.path]);
-
   return (
-    <Dialog
+    <PaneDialog
       open
       onOpenChange={(open) => {
         if (!open) onClose();
       }}
       title={entry.name}
       size="large"
-      confirmLabel="Done"
-      onConfirm={onClose}
+      footer={
+        <PaneDialogClose asChild>
+          <Button variant="accent" autoFocus>
+            Done
+          </Button>
+        </PaneDialogClose>
+      }
     >
-      <div className="h-[55vh] min-h-0 flex flex-col">
+      <div className="h-[55vh] min-h-0 flex flex-col p-3">
         {query.isPending ? (
           <div className="flex-1 flex items-center justify-center">
-            <Loader2Icon className="size-5 animate-spin text-tertiary" />
+            <Loader2Icon className="size-5 animate-spin text-tertiary" aria-label="Loading" />
           </div>
         ) : query.isError ? (
-          <div className="flex-1 flex items-center justify-center p-6">
-            <Text color="secondary" variant="small">
-              {query.error.message}
+          <div role="alert" className="flex-1 flex flex-col items-center justify-center gap-2 p-6 text-center">
+            <AlertCircleIcon className="size-5 text-tertiary" aria-hidden="true" />
+            <Text color="secondary" variant="small" className="select-text">
+              {friendlyFsError(query.error).title}
             </Text>
+            <Button variant="filled" size="small" onClick={() => void query.refetch()}>
+              Try Again
+            </Button>
           </div>
         ) : query.data.isBinary ? (
           <div className="flex-1 flex flex-col items-center justify-center gap-2 text-center p-6">
-            <FileIcon className="size-8 text-tertiary" />
+            <FileIcon className="size-8 text-tertiary" aria-hidden="true" />
             <Text color="secondary">This looks like a binary file and can't be previewed as text.</Text>
           </div>
         ) : query.data.text.length === 0 ? (
           <div className="flex-1 flex items-center justify-center p-6">
-            <Text color="secondary">Empty file.</Text>
+            <Text color="secondary">This file is empty.</Text>
           </div>
         ) : (
           <ScrollArea className="flex-1 min-h-0 rounded-medium bg-control-subtle/40 border border-separator">
-            <pre className="p-3 text-xs font-mono leading-relaxed whitespace-pre text-primary">
+            <pre className="p-3 text-xs font-mono leading-relaxed whitespace-pre text-primary select-text">
               {query.data.text}
             </pre>
           </ScrollArea>
@@ -72,6 +81,6 @@ export function FilePreview({ mode, sessionId, entry, onClose }: FilePreviewProp
           </Text>
         )}
       </div>
-    </Dialog>
+    </PaneDialog>
   );
 }

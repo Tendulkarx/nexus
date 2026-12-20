@@ -1,84 +1,77 @@
 import * as React from "react";
-import { Input, Button, Select, SelectTrigger, SelectValue, SelectContent, SelectItem, Text, toast } from "@renderer/lib/ui";
+import { Input, Button, Select, SelectTrigger, SelectValue, SelectContent, SelectItem, Text } from "@renderer/lib/ui";
 import { ZapIcon, Loader2Icon } from "lucide-react";
-import { ipc } from "@renderer/lib/ipc";
 import type { Protocol, SessionInfo } from "@shared/ipc-contract";
+import { QUICK_CONNECT_PROTOCOLS, defaultPort, protocolLabel } from "@shared/protocols";
+import { useConnect } from "./use-connect";
+import { quickConnectProblem, splitHostInput, toQuickConnectInput } from "./quick-connect";
 
 interface QuickConnectBarProps {
-  onConnect: (sessionInfo: SessionInfo) => void;
+  /** Called after the session opened (the shared connect flow has already added its tab). */
+  onConnect?: (sessionInfo: SessionInfo) => void;
 }
 
-const DEFAULT_PORTS: Record<Protocol, number> = {
-  sftp: 22,
-  ftp: 21,
-  ftps: 990,
-  ssh: 22,
-  rdp: 3389,
-  vnc: 5900,
-  mosh: 22,
-  telnet: 23,
-  serial: 115200,
-};
-
 export function QuickConnectBar({ onConnect }: QuickConnectBarProps) {
+  const { connectInline } = useConnect();
   const [protocol, setProtocol] = React.useState<Protocol>("sftp");
   const [host, setHost] = React.useState("");
   const [username, setUsername] = React.useState("");
   const [password, setPassword] = React.useState("");
-  const [port, setPort] = React.useState("22");
+  const [port, setPort] = React.useState(String(defaultPort("sftp")));
   const [isConnecting, setIsConnecting] = React.useState(false);
 
-  React.useEffect(() => {
-    setPort(String(DEFAULT_PORTS[protocol]));
-  }, [protocol]);
+  const draft = { protocol, host, port, username };
+  const problem = quickConnectProblem(draft);
 
-  async function handleQuickConnect() {
-    if (!host.trim() || !username.trim()) return;
-    console.log("[QuickConnectBar:connect]", { protocol, host, username });
+  function changeProtocol(next: Protocol) {
+    setProtocol(next);
+    setPort(String(defaultPort(next)));
+  }
+
+  /** "deploy@web-1:2222" typed into the host field fills in the other fields. */
+  function onHostBlur() {
+    const parts = splitHostInput(host);
+    if (parts.username && !username) setUsername(parts.username);
+    if (parts.port) setPort(parts.port);
+    if (parts.username || parts.port) setHost(parts.host);
+  }
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (problem || isConnecting) return;
     setIsConnecting(true);
     try {
-      const sessionInfo = await ipc.session.connect({
-        inlineProfile: {
-          name: `${username}@${host}`,
-          protocol,
-          host: host.trim(),
-          port: parseInt(port, 10) || DEFAULT_PORTS[protocol],
-          username: username.trim(),
-          authType: "password",
-          tags: [],
-          folderId: null,
-          defaultRemotePath: null,
-          color: null,
-          secret: password || undefined,
-        },
-        secret: password || undefined,
-      });
-      console.log("[QuickConnectBar:connected]", sessionInfo);
-      onConnect(sessionInfo);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Connection failed";
-      toast.error(`Quick connect: ${msg}`);
+      const info = await connectInline(toQuickConnectInput(draft), password);
+      if (info) {
+        setPassword("");
+        onConnect?.(info);
+      }
     } finally {
       setIsConnecting(false);
     }
   }
 
   return (
-    <div className="flex items-center gap-2 px-4 py-2 border-b border-separator bg-chrome overflow-x-auto">
-      <ZapIcon className="size-3.5 text-accent shrink-0" />
-      <Text variant="small" color="secondary" className="shrink-0">Quick Connect</Text>
+    <form
+      onSubmit={(e) => void handleSubmit(e)}
+      aria-label="Quick Connect"
+      className="flex items-center gap-2 px-4 py-2 border-b border-separator bg-chrome overflow-x-auto"
+    >
+      <ZapIcon className="size-3.5 text-accent shrink-0" aria-hidden="true" />
+      <Text variant="small" color="secondary" className="shrink-0">
+        Quick Connect
+      </Text>
 
-      <Select value={protocol} onValueChange={(v) => setProtocol(v as Protocol)}>
-        <SelectTrigger variant="filled" size="small" className="w-[72px] shrink-0">
+      <Select value={protocol} onValueChange={(v) => changeProtocol(v as Protocol)}>
+        <SelectTrigger variant="filled" size="small" className="w-[80px] shrink-0" aria-label="Protocol">
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
-          <SelectItem value="sftp">SFTP</SelectItem>
-          <SelectItem value="ftp">FTP</SelectItem>
-          <SelectItem value="ftps">FTPS</SelectItem>
-          <SelectItem value="ssh">SSH</SelectItem>
-          <SelectItem value="mosh">Mosh</SelectItem>
-          <SelectItem value="telnet">Telnet</SelectItem>
+          {QUICK_CONNECT_PROTOCOLS.map((p) => (
+            <SelectItem key={p} value={p}>
+              {protocolLabel(p)}
+            </SelectItem>
+          ))}
         </SelectContent>
       </Select>
 
@@ -86,48 +79,54 @@ export function QuickConnectBar({ onConnect }: QuickConnectBarProps) {
         size="small"
         variant="filled"
         placeholder="hostname"
+        aria-label="Host"
         value={host}
         onChange={(e) => setHost(e.target.value)}
-        className="flex-1 min-w-0"
-        onKeyDown={(e) => { if (e.key === "Enter") void handleQuickConnect(); }}
+        onBlur={onHostBlur}
+        className="flex-1 min-w-24"
       />
       <Input
         size="small"
         variant="filled"
         placeholder="port"
+        aria-label="Port"
+        inputMode="numeric"
         value={port}
         onChange={(e) => setPort(e.target.value)}
+        aria-invalid={problem?.startsWith("Port") || undefined}
         className="w-16 shrink-0"
       />
       <Input
         size="small"
         variant="filled"
-        placeholder="username"
+        placeholder={protocol === "telnet" ? "username (optional)" : "username"}
+        aria-label="Username"
         value={username}
         onChange={(e) => setUsername(e.target.value)}
         className="w-28 shrink-0"
-        onKeyDown={(e) => { if (e.key === "Enter") void handleQuickConnect(); }}
       />
       <Input
         size="small"
         variant="filled"
         type="password"
         placeholder="password"
+        aria-label="Password"
+        autoComplete="off"
         value={password}
         onChange={(e) => setPassword(e.target.value)}
         className="w-28 shrink-0"
-        onKeyDown={(e) => { if (e.key === "Enter") void handleQuickConnect(); }}
       />
 
       <Button
+        type="submit"
         variant="accent"
         size="small"
-        onClick={() => void handleQuickConnect()}
-        disabled={isConnecting || !host.trim() || !username.trim()}
-        className="shrink-0"
+        disabled={isConnecting || problem !== null}
+        title={problem ?? undefined}
+        className="shrink-0 min-w-16"
       >
-        {isConnecting ? <Loader2Icon className="size-3.5 animate-spin" /> : "Connect"}
+        {isConnecting ? <Loader2Icon className="size-3.5 animate-spin" aria-label="Connecting" /> : "Connect"}
       </Button>
-    </div>
+    </form>
   );
 }

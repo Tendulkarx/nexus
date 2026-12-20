@@ -7,6 +7,7 @@
 import * as React from "react";
 import { DEFAULT_PREFERENCES, type AppPreferences, type PreferencesPatch } from "@shared/preferences";
 import { ipc } from "./ipc";
+import { dataEqual } from "./data-equal";
 
 let current: AppPreferences = DEFAULT_PREFERENCES;
 let started = false;
@@ -35,8 +36,29 @@ function subscribe(listener: () => void): () => void {
   return () => listeners.delete(listener);
 }
 
-export function usePreferences(): AppPreferences {
-  return React.useSyncExternalStore(subscribe, () => current);
+/**
+ * The preferences, or one slice of them. With a selector the component
+ * re-renders only when its slice's value changes: every preferences:changed
+ * event delivers a fresh object, so slices are compared structurally
+ * (dataEqual) rather than by identity. Keep selectors cheap; they run on
+ * every change.
+ */
+export function usePreferences<T = AppPreferences>(selector?: (prefs: AppPreferences) => T): T {
+  const last = React.useRef<{ source: AppPreferences; value: T } | null>(null);
+  const getSnapshot = (): T => {
+    // Without a selector T is AppPreferences (its default).
+    if (!selector) return current as T;
+    const cached = last.current;
+    if (cached && cached.source === current) return cached.value;
+    const value = selector(current);
+    if (cached && dataEqual(cached.value, value)) {
+      cached.source = current;
+      return cached.value;
+    }
+    last.current = { source: current, value };
+    return value;
+  };
+  return React.useSyncExternalStore(subscribe, getSnapshot);
 }
 
 /** Current value outside React (e.g. inside a callback). */

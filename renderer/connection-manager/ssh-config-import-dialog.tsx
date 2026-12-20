@@ -9,6 +9,7 @@
 import * as React from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Dialog, Checkbox, Text, toast } from "@renderer/lib/ui";
+import { errorMessage } from "@shared/error-message";
 import { ipc } from "@renderer/lib/ipc";
 import type { ConnectionInput, SshConfigHost } from "@shared/ipc-contract";
 
@@ -18,7 +19,8 @@ interface SshConfigImportDialogProps {
 }
 
 function buildProfileInput(host: SshConfigHost, jumpTarget: SshConfigHost | undefined): ConnectionInput {
-  const authType = host.identityFile ? "key" : "password";
+  // Main works this out from IdentityAgent / IdentityFile and whether an agent is running.
+  const authType = host.suggestedAuthType ?? (host.identityFile ? "key" : "password");
   return {
     name: host.alias,
     protocol: "ssh",
@@ -38,8 +40,11 @@ function buildProfileInput(host: SshConfigHost, jumpTarget: SshConfigHost | unde
           host: jumpTarget.hostName || jumpTarget.alias,
           port: jumpTarget.port ?? 22,
           username: jumpTarget.user ?? "",
-          authType: jumpTarget.identityFile ? "key" : "password",
-          privateKeyPath: jumpTarget.identityFile ?? null,
+          authType: jumpTarget.suggestedAuthType ?? (jumpTarget.identityFile ? "key" : "password"),
+          privateKeyPath:
+            (jumpTarget.suggestedAuthType ?? (jumpTarget.identityFile ? "key" : "password")) === "key"
+              ? (jumpTarget.identityFile ?? null)
+              : null,
         }
       : null,
   };
@@ -69,8 +74,7 @@ export function SshConfigImportDialog({ open, onOpenChange }: SshConfigImportDia
       const chosen = hosts.filter((h) => selected.has(h.alias));
       let imported = 0;
       for (const host of chosen) {
-        const jumpTarget =
-          host.proxyJump && selected.has(host.proxyJump) ? byAlias.get(host.proxyJump) : undefined;
+        const jumpTarget = host.proxyJump && selected.has(host.proxyJump) ? byAlias.get(host.proxyJump) : undefined;
         await ipc.connections.create({ input: buildProfileInput(host, jumpTarget) });
         imported++;
       }
@@ -81,7 +85,7 @@ export function SshConfigImportDialog({ open, onOpenChange }: SshConfigImportDia
       onOpenChange(false);
       toast.success(`Imported ${imported} connection${imported === 1 ? "" : "s"}`);
     },
-    onError: (err: Error) => toast.error(err.message),
+    onError: (err) => toast.error("Couldn't import from ~/.ssh/config", { description: errorMessage(err) }),
   });
 
   function toggle(alias: string) {
@@ -99,13 +103,13 @@ export function SshConfigImportDialog({ open, onOpenChange }: SshConfigImportDia
       onOpenChange={onOpenChange}
       title="Import from ~/.ssh/config"
       size="medium"
-      confirmLabel={importMutation.isPending ? "Importing..." : "Import Selected"}
+      confirmLabel={importMutation.isPending ? "Importing…" : "Import Selected"}
       confirmDisabled={selected.size === 0 || importMutation.isPending}
       onConfirm={() => importMutation.mutate()}
     >
       {hostsQuery.isPending ? (
         <div className="p-4">
-          <Text color="secondary">Reading ~/.ssh/config...</Text>
+          <Text color="secondary">Reading ~/.ssh/config…</Text>
         </div>
       ) : hosts.length === 0 ? (
         <div className="p-4">
@@ -124,7 +128,9 @@ export function SshConfigImportDialog({ open, onOpenChange }: SshConfigImportDia
                 className="mt-0.5 shrink-0"
               />
               <div className="flex flex-col min-w-0">
-                <Text variant="strong" truncate>{host.alias}</Text>
+                <Text variant="strong" truncate>
+                  {host.alias}
+                </Text>
                 <Text variant="small" color="tertiary" truncate>
                   {host.user ? `${host.user}@` : ""}
                   {host.hostName ?? host.alias}

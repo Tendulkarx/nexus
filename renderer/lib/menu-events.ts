@@ -28,3 +28,30 @@ export const SPLIT_TERMINAL_EVENT = "nexus:split-terminal";
 export interface SplitTerminalEventDetail {
   direction: "horizontal" | "vertical";
 }
+
+/**
+ * Every application-menu action is re-dispatched on `window` as this DOM event (by AppShell in the
+ * main window and SessionWindowView in a popped-out one), so feature code can react without its own
+ * IPC listener: `window.addEventListener(MENU_ACTION_EVENT, (e) => e.detail.action === "go-to-folder" …)`.
+ * Handlers must check they're the visible/active instance (e.g. the active session tab's focused
+ * pane) before acting, since several instances may be mounted.
+ */
+export const MENU_ACTION_EVENT = "nexus:menu-action";
+
+export interface MenuActionEventDetail {
+  action: string;
+}
+
+/**
+ * Application-menu actions arriving on IPC.menu.action ("menu:action"). See
+ * shared/menu-actions.ts for the full list; AppShell handles the File ones.
+ */
+export {
+  MENU_ACTIONS,
+  SELECT_TAB_ACTION_PREFIX,
+  parseSelectTabAction,
+  parseSidebarAction,
+  selectTabAction,
+  type MenuAction,
+  type SelectTabAction,
+} from "@shared/menu-actions";

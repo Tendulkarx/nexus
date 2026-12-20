@@ -2,35 +2,52 @@ import * as React from "react";
 import { createPortal } from "react-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { Button, PanelGroup, Panel, Text, toast } from "@renderer/lib/ui";
-import { TerminalIcon, FolderIcon, ArrowDownToLineIcon, NetworkIcon, ExternalLinkIcon } from "lucide-react";
+import {
+  TerminalIcon,
+  FolderIcon,
+  ArrowDownToLineIcon,
+  NetworkIcon,
+  ExternalLinkIcon,
+  Loader2Icon,
+} from "lucide-react";
 import { cn } from "@renderer/lib/cn";
-import { getSession, removeSession } from "@renderer/lib/sessions";
-import { clearSessionStatus, useSessionStatus } from "@renderer/lib/session-status";
-import { CONNECT_PROFILE_EVENT, type ConnectProfileEventDetail } from "@renderer/lib/menu-events";
+import { getSession } from "@renderer/lib/sessions";
+import { useSessionStatus } from "@renderer/lib/session-status";
+import { popOutSession, reconnectSession } from "@renderer/lib/session-actions";
+import { canReopen } from "@renderer/lib/reconnect-policy";
+import { errorMessage } from "@shared/error-message";
 import { SessionDot } from "@renderer/main/shell/session-dot";
-import { closeOpenSession, useOpenSessions } from "@renderer/lib/open-sessions-store";
+import { MAX_AUTO_RECONNECT_ATTEMPTS, useAutoReconnect, type AutoReconnectState } from "./use-auto-reconnect";
+import { closeOpenSession, useIsActiveSession } from "@renderer/lib/open-sessions-store";
 import { useFilesSidebarSlot } from "@renderer/lib/files-sidebar-slot";
 import { getPreferences } from "@renderer/lib/preferences";
 import { ipc } from "@renderer/lib/ipc";
-import { useTransfers } from "@renderer/lib/use-transfers";
-import { DualPaneView } from "./files/dual-pane-view";
-import { RemoteFilesPanel } from "./files/remote-files-panel";
-import { TerminalTabs } from "./terminal/terminal-tabs";
+import { useActiveTransferCount } from "@renderer/lib/use-transfers";
 import { TransferQueuePanel } from "./transfer-queue/transfer-queue-panel";
-import { RemoteDesktopPane } from "./remote-desktop/remote-desktop-pane";
-import { VncPane } from "./remote-desktop/vnc-pane";
+import { useTransferQueueOpen } from "./transfer-queue/queue-visibility";
 import { PortForwardPanel } from "./port-forwards/port-forward-panel";
 import type { SessionInfo } from "@shared/ipc-contract";
+
+// The heavy views load on first use, so the shell paints before xterm, CodeMirror or noVNC are parsed.
+const DualPaneView = React.lazy(() => import("./files/dual-pane-view").then((m) => ({ default: m.DualPaneView })));
+const RemoteFilesPanel = React.lazy(() =>
+  import("./files/remote-files-panel").then((m) => ({ default: m.RemoteFilesPanel })),
+);
+const TerminalTabs = React.lazy(() => import("./terminal/terminal-tabs").then((m) => ({ default: m.TerminalTabs })));
+const VncPane = React.lazy(() => import("./remote-desktop/vnc-pane").then((m) => ({ default: m.VncPane })));
+const RemoteDesktopPane = React.lazy(() =>
+  import("./remote-desktop/remote-desktop-pane").then((m) => ({ default: m.RemoteDesktopPane })),
+);
 
 interface WorkspaceViewProps {
   sessionId: string;
   /**
-   * Only passed by the main window's AppShell — pops this session into its
-   * own BrowserWindow (see main/windows/session-window.ts) and removes it
-   * from the main window's tab list. Omitted (and so hidden) in the popped-out
-   * window itself, which renders this same component for just that one session.
+   * Set only by the main window's AppShell: shows the button that pops this
+   * session into its own BrowserWindow (see main/windows/session-window.ts)
+   * and removes it from the main window's tab list. The popped-out window
+   * renders this same component without it.
    */
-  onPopOut?: () => void;
+  canPopOut?: boolean;
 }
 
 /** What fills a file session's tab: its terminal, or the dual-pane file browser. */
@@ -42,12 +59,58 @@ function defaultMainView(session: Pick<SessionInfo, "protocol" | "supportsTermin
   return getPreferences().sessions.sshOpensOn;
 }
 
-export function WorkspaceView({ sessionId, onPopOut }: WorkspaceViewProps) {
+/** What the disconnected banner says about the automatic reconnect. */
+function autoReconnectText(state: AutoReconnectState): string | null {
+  switch (state.phase) {
+    case "waiting":
+      return `Reconnecting in ${state.secondsLeft} s (attempt ${state.attempt} of ${MAX_AUTO_RECONNECT_ATTEMPTS})…`;
+    case "connecting":
+      return `Reconnecting (attempt ${state.attempt} of ${MAX_AUTO_RECONNECT_ATTEMPTS})…`;
+    case "gave-up":
+      return state.error ? `Couldn't reconnect: ${state.error}` : "Couldn't reconnect.";
+    default:
+      return null;
+  }
+}
+
+/** Small, quiet placeholder while a lazily loaded view arrives (usually a frame or two). */
+export function ViewFallback() {
+  return (
+    <div className="h-full flex items-center justify-center" aria-busy="true">
+      <Loader2Icon className="size-4 animate-spin text-tertiary" aria-label="Loading" />
+    </div>
+  );
+}
+
+/** The header's transfer-queue toggle. Subscribes to the queue's pending count itself, so progress ticks re-render only this. */
+function TransferQueueButton({ sessionId, onClick }: { sessionId: string; onClick: () => void }) {
+  const pending = useActiveTransferCount(sessionId);
+  return (
+    <Button
+      variant="transparent"
+      size="small"
+      iconOnly
+      onClick={onClick}
+      aria-label={pending > 0 ? `Toggle transfer queue (${pending} pending)` : "Toggle transfer queue"}
+    >
+      <div className="relative">
+        <ArrowDownToLineIcon className="size-3.5" />
+        {pending > 0 && <span className="absolute -top-1 -right-1 size-1.5 rounded-full bg-accent" />}
+      </div>
+    </Button>
+  );
+}
+
+/**
+ * One session tab. Memoised on its (primitive) props: switching tabs, other
+ * sessions' activity and transfer progress don't re-render it.
+ */
+export const WorkspaceView = React.memo(function WorkspaceView({ sessionId, canPopOut = false }: WorkspaceViewProps) {
   const qc = useQueryClient();
   const session = getSession(sessionId);
   // In the main window the shell provides the Files and Tunnels sidebars; a
   // popped-out window has neither, so it keeps the in-tab port forwards panel.
-  const inShell = onPopOut !== undefined;
+  const inShell = canPopOut;
 
   const [mainView, setMainView] = React.useState<MainView>(() => (session ? defaultMainView(session) : "files"));
   // The terminal mounts the first time it's shown and then stays mounted, so
@@ -55,26 +118,23 @@ export function WorkspaceView({ sessionId, onPopOut }: WorkspaceViewProps) {
   // one nobody asked for.
   const [terminalMounted, setTerminalMounted] = React.useState(mainView === "terminal");
   const [showForwards, setShowForwards] = React.useState(false);
-  const [showTransfers, setShowTransfers] = React.useState(false);
-
-  const transferState = useTransfers();
-  const activeCount = transferState.active.length;
+  // Opens itself on the session's first transfer unless the user closed it (queue-visibility.ts).
+  const { open: showTransfers, toggle: toggleTransfers, close: closeTransfers } = useTransferQueueOpen(sessionId);
 
   const filesSlot = useFilesSidebarSlot();
-  const { active } = useOpenSessions();
+  const isActive = useIsActiveSession(sessionId);
 
   const status = useSessionStatus(sessionId);
+  const disconnected = status.state === "disconnected" && session !== undefined && session.kind !== "display";
+  const autoReconnect = useAutoReconnect(sessionId, disconnected && session !== undefined && canReopen(session));
+  const autoText = autoReconnectText(autoReconnect.state);
 
-  /** Opens a fresh session from the same profile (the connect flow handles prompts), then closes this dead tab. */
+  /**
+   * Reconnect in place: a new session from the same profile (or a new local shell) takes over this
+   * tab, keeping its position, terminal tabs and splits (lib/session-actions.ts).
+   */
   function reconnect() {
-    if (!session?.profileId) return;
-    window.dispatchEvent(
-      new CustomEvent<ConnectProfileEventDetail>(CONNECT_PROFILE_EVENT, { detail: { profileId: session.profileId } }),
-    );
-    void ipc.session.disconnect({ sessionId }).catch(() => {});
-    removeSession(sessionId);
-    clearSessionStatus(sessionId);
-    closeOpenSession(sessionId);
+    void reconnectSession(sessionId);
   }
 
   function showView(view: MainView) {
@@ -85,13 +145,11 @@ export function WorkspaceView({ sessionId, onPopOut }: WorkspaceViewProps) {
   // Toast + refresh when an externally-edited file is saved back to the server.
   React.useEffect(() => {
     const offSaved = ipc.edit.onSaved((e) => {
-      console.log("[WorkspaceView:edit:saved]", e);
       toast.success(`Saved "${e.name}" to the server`);
       void qc.invalidateQueries({ queryKey: ["remote", sessionId] });
     });
     const offError = ipc.edit.onError((e) => {
-      console.log("[WorkspaceView:edit:error]", e);
-      toast.error(`Couldn't save changes: ${e.message}`);
+      toast.error(`Couldn't save changes: ${errorMessage(e.message)}`);
     });
     return () => {
       offSaved();
@@ -170,37 +228,44 @@ export function WorkspaceView({ sessionId, onPopOut }: WorkspaceViewProps) {
               <NetworkIcon className="size-3.5" />
             </Button>
           )}
-          {session.kind === "file" && (
+          {session.kind === "file" && <TransferQueueButton sessionId={sessionId} onClick={toggleTransfers} />}
+          {canPopOut && (
             <Button
               variant="transparent"
               size="small"
               iconOnly
-              onClick={() => setShowTransfers((v) => !v)}
-              aria-label="Toggle transfer queue"
+              onClick={() => void popOutSession(sessionId)}
+              aria-label="Open in new window"
             >
-              <div className="relative">
-                <ArrowDownToLineIcon className="size-3.5" />
-                {activeCount > 0 && <span className="absolute -top-1 -right-1 size-1.5 rounded-full bg-accent" />}
-              </div>
-            </Button>
-          )}
-          {onPopOut && (
-            <Button variant="transparent" size="small" iconOnly onClick={onPopOut} aria-label="Open in new window">
               <ExternalLinkIcon className="size-3.5" />
             </Button>
           )}
         </div>
       </div>
 
-      {status.state === "disconnected" && session.kind !== "display" && (
-        <div className="flex flex-wrap items-center gap-3 px-4 py-2 border-b border-separator bg-support-red/10 text-sm shrink-0">
-          <span className="flex-1 min-w-0 text-primary">
-            Disconnected{status.detail ? `: ${status.detail}` : ""}. The terminal and file views below are no longer
-            live.
+      {disconnected && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center gap-3 px-4 py-2 border-b border-separator bg-support-red/10 text-sm shrink-0"
+        >
+          <span className="flex-1 min-w-0 text-primary select-text">
+            Disconnected{status.detail ? `: ${errorMessage(status.detail)}` : ""}. The terminal and file views below
+            are no longer live.
+            {autoText && <span className="ml-1 text-secondary">{autoText}</span>}
           </span>
-          {session.profileId && (
-            <Button variant="accent" size="small" onClick={reconnect}>
-              Reconnect
+          {autoReconnect.state.phase === "waiting" && (
+            <Button variant="transparent" size="small" onClick={autoReconnect.cancel}>
+              Cancel
+            </Button>
+          )}
+          {canReopen(session) && (
+            <Button
+              variant="accent"
+              size="small"
+              onClick={reconnect}
+              disabled={autoReconnect.state.phase === "connecting"}
+            >
+              {autoReconnect.state.phase === "waiting" ? "Reconnect Now" : "Reconnect"}
             </Button>
           )}
         </div>
@@ -210,12 +275,21 @@ export function WorkspaceView({ sessionId, onPopOut }: WorkspaceViewProps) {
         // Remote Desktop (rdp) — no file browsing/terminal/transfers, just
         // the embedded native remote-desktop view filling the rest of the tab.
         <div className="flex-1 min-h-0">
-          {session.protocol === "vnc" ? <VncPane session={session} /> : <RemoteDesktopPane session={session} />}
+          <React.Suspense fallback={<ViewFallback />}>
+            {/* Keyed by session: a reconnect in place gives the viewer a fresh start on the new session. */}
+            {session.protocol === "vnc" ? (
+              <VncPane key={session.sessionId} session={session} isVisible={isActive || !inShell} />
+            ) : (
+              <RemoteDesktopPane key={session.sessionId} session={session} />
+            )}
+          </React.Suspense>
         </div>
       ) : session.kind === "terminal" ? (
         // Mosh and local shells — terminal-only, no filesystem.
         <div className="flex-1 min-h-0">
-          <TerminalTabs session={session} isVisible={true} />
+          <React.Suspense fallback={<ViewFallback />}>
+            <TerminalTabs session={session} isVisible={true} />
+          </React.Suspense>
         </div>
       ) : (
         <>
@@ -223,11 +297,15 @@ export function WorkspaceView({ sessionId, onPopOut }: WorkspaceViewProps) {
             <Panel id="workspace-main" className="h-full relative">
               {terminalMounted && (
                 <div className={cn("absolute inset-0", mainView !== "terminal" && "hidden")}>
-                  <TerminalTabs session={session} isVisible={mainView === "terminal"} />
+                  <React.Suspense fallback={<ViewFallback />}>
+                    <TerminalTabs session={session} isVisible={mainView === "terminal"} />
+                  </React.Suspense>
                 </div>
               )}
               <div className={cn("absolute inset-0", mainView !== "files" && "hidden")}>
-                <DualPaneView session={session} transferState={transferState} />
+                <React.Suspense fallback={<ViewFallback />}>
+                  <DualPaneView session={session} />
+                </React.Suspense>
               </div>
             </Panel>
             {forwardsOpen && (
@@ -237,19 +315,15 @@ export function WorkspaceView({ sessionId, onPopOut }: WorkspaceViewProps) {
             )}
           </PanelGroup>
 
-          {showTransfers && (
-            <TransferQueuePanel
-              transfers={transferState.transfers}
-              onCancel={transferState.cancelTransfer}
-              onClose={() => setShowTransfers(false)}
-            />
-          )}
+          {showTransfers && <TransferQueuePanel sessionId={sessionId} onClose={closeTransfers} />}
 
           {/* The shell's Files sidebar, showing this session's browser only while its tab is active. */}
           {filesSlot &&
             createPortal(
-              <div className={cn("h-full", active !== sessionId && "hidden")}>
-                <RemoteFilesPanel session={session} transferState={transferState} />
+              <div className={cn("h-full", !isActive && "hidden")}>
+                <React.Suspense fallback={<ViewFallback />}>
+                  <RemoteFilesPanel session={session} />
+                </React.Suspense>
               </div>,
               filesSlot,
             )}
@@ -257,4 +331,4 @@ export function WorkspaceView({ sessionId, onPopOut }: WorkspaceViewProps) {
       )}
     </div>
   );
-}
+});

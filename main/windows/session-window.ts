@@ -9,15 +9,26 @@
 import { BrowserWindow } from "electron";
 import { getPreloadPath, getWindowUrl } from "./window-paths.js";
 import { logger } from "../logger.js";
+import { sessionManager } from "../services/session-manager.js";
+import { sessionOwnership } from "../services/session-ownership.js";
+
+import type { WebContents } from "electron";
 
 const sessionWindows = new Map<string, BrowserWindow>();
 
-export async function openSessionWindow(sessionId: string): Promise<void> {
+/**
+ * Shows `sessionId` in its own window. The new window claims the session and
+ * `requester` (the window it was popped out of, which closes its tab) lets go
+ * of it, so the session lives exactly as long as the windows showing it.
+ */
+export async function openSessionWindow(sessionId: string, requester?: WebContents): Promise<void> {
+  if (!sessionManager.has(sessionId)) throw new Error(`No active session: ${sessionId}`);
   const existing = sessionWindows.get(sessionId);
   if (existing && !existing.isDestroyed()) {
     logger.debug("session-window", "Session window already exists, showing it", { sessionId });
     existing.show();
     existing.focus();
+    handOver(sessionId, existing, requester);
     return;
   }
 
@@ -58,6 +69,15 @@ export async function openSessionWindow(sessionId: string): Promise<void> {
   logger.info("session-window", "Loading session window URL", { url });
 
   await win.loadURL(url);
+  // Claimed only once loaded, so the window's own first navigation isn't
+  // mistaken for a reload (see session-ownership.ts).
+  handOver(sessionId, win, requester);
+}
+
+function handOver(sessionId: string, win: BrowserWindow, requester?: WebContents): void {
+  if (win.isDestroyed()) return;
+  sessionOwnership.claim(sessionId, win.webContents);
+  if (requester && requester.id !== win.webContents.id) sessionOwnership.unclaim(sessionId, requester.id);
 }
 
 export function getSessionWindow(sessionId: string): BrowserWindow | null {

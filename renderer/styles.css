@@ -11,12 +11,27 @@
  * This file is the whole theme.
  */
 :root {
+  color-scheme: light;
   --bg: #fafbfc;
   --bg-secondary: #eef0f4;
   --fg: #1c2333;
   --theme-accent: #2a6df0;
   --accent-fg: #ffffff;
   --selection: #2a6df0;
+  /* How much of the sidebar colour covers the window's vibrancy (see "Vibrancy" below). */
+  --sidebar-opacity: 72%;
+
+  /* Status and category colours. Light-theme shades are dark enough for AA
+     text on --bg and on their own 15% tint. */
+  --support-green: #15803d;
+  --support-blue: #1d5fd6;
+  --support-yellow: #a16207;
+  --support-red: #c81e1e;
+  --support-orange: #c2410c;
+  --support-purple: #7e3fd4;
+  --support-magenta: #b5257f;
+  --support-teal: #0f766e;
+  --support-gray: #5b6577;
 
   --cm-keyword: #7c3aed;
   --cm-string: #15803d;
@@ -32,12 +47,24 @@
    foreground #F8F8F2, cyan #8BE9FD) so app chrome and terminal match. The
    accent is light, so text on it is dark. */
 .dark {
+  color-scheme: dark;
   --bg: #182028;
   --bg-secondary: #10171d;
   --fg: #f8f8f2;
   --theme-accent: #8be9fd;
   --accent-fg: #0b1015;
   --selection: #8be9fd;
+  --sidebar-opacity: 66%;
+
+  --support-green: #50fa7b;
+  --support-blue: #6cb6ff;
+  --support-yellow: #f1fa8c;
+  --support-red: #ff6e6e;
+  --support-orange: #ffb86c;
+  --support-purple: #bd93f9;
+  --support-magenta: #ff79c6;
+  --support-teal: #5eead4;
+  --support-gray: #a7b0c0;
 
   --cm-keyword: #c084fc;
   --cm-string: #86efac;
@@ -54,12 +81,22 @@
    bg-control, …) follows ob_dark without separate classes. Keep in sync with
    renderer/workspace/terminal/terminal-theme.ts. */
 .terminal-surface {
+  color-scheme: dark;
   --bg: #182028;
   --bg-secondary: #10171d;
   --fg: #f8f8f2;
   --theme-accent: #8be9fd;
   --accent-fg: #0b1015;
   --selection: #8be9fd;
+  --support-green: #50fa7b;
+  --support-blue: #6cb6ff;
+  --support-yellow: #f1fa8c;
+  --support-red: #ff6e6e;
+  --support-orange: #ffb86c;
+  --support-purple: #bd93f9;
+  --support-magenta: #ff79c6;
+  --support-teal: #5eead4;
+  --support-gray: #a7b0c0;
   background: var(--bg);
   color: var(--fg);
 }
@@ -77,12 +114,35 @@
   --color-field: color-mix(in oklab, var(--fg) 26%, transparent);
   --color-separator: color-mix(in oklab, var(--fg) 18%, transparent);
   --color-popover: var(--bg-secondary);
-  --color-chrome: var(--bg-secondary);
+  /* --chrome-opacity is 100% except in windows showing vibrancy (below). */
+  --color-chrome: color-mix(in oklab, var(--bg-secondary) var(--chrome-opacity, 100%), transparent);
+  /* Sidebar and icon rail: translucent where the window shows vibrancy. */
+  --color-sidebar: color-mix(in oklab, var(--bg-secondary) var(--sidebar-opacity), transparent);
+  /* The page and text colours themselves, for ring-offset-bg, border-bg, from-fg/5 and similar. */
+  --color-bg: var(--bg);
+  --color-fg: var(--fg);
 
-  --color-support-green: #22c55e;
-  --color-support-blue: #3b82f6;
-  --color-support-yellow: #eab308;
-  --color-support-red: #ef4444;
+  --color-support-green: var(--support-green);
+  --color-support-blue: var(--support-blue);
+  --color-support-yellow: var(--support-yellow);
+  --color-support-red: var(--support-red);
+  --color-support-orange: var(--support-orange);
+  --color-support-purple: var(--support-purple);
+  --color-support-magenta: var(--support-magenta);
+  --color-support-teal: var(--support-teal);
+  --color-support-gray: var(--support-gray);
+  /* Error text and icons (text-destructive); --color-danger is the solid fill
+     behind white text (destructive buttons), the same in both themes. */
+  --color-destructive: var(--support-red);
+  --color-danger: #d02a2a;
+
+  /* macOS sizes: 13 px body (text-sm), 11 px secondary (text-xs, text-small). */
+  --text-sm: 0.8125rem;
+  --text-sm--line-height: 1.125rem;
+  --text-xs: 0.6875rem;
+  --text-xs--line-height: 0.9375rem;
+  --text-small: 0.6875rem;
+  --text-small--line-height: 0.9375rem;
 
   --radius-card: 0.75rem;
   --radius-medium: 0.5rem;
@@ -98,11 +158,72 @@ body,
 body {
   background: var(--bg);
   color: var(--fg);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
   -webkit-font-smoothing: antialiased;
+  /* App chrome behaves like a Mac app: no text selection or I-beam on labels. */
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+
+/* Where text is content rather than chrome, it stays selectable: fields, code,
+   previews, error text. Add `select-text` to anything else that should be. */
+input,
+textarea,
+[contenteditable]:not([contenteditable="false"]),
+code,
+pre,
+kbd,
+.select-text,
+[role="alert"] {
+  user-select: text;
+  -webkit-user-select: text;
+}
+input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]),
+textarea {
+  cursor: text;
+}
+input:read-only {
+  cursor: default;
 }
 
 ::selection {
   background: color-mix(in oklab, var(--selection) 35%, transparent);
+}
+
+/* Thinner Lucide strokes, closer to SF Symbols. Only icons left at Lucide's
+   default width; an explicit strokeWidth prop still wins. */
+.lucide[stroke-width="2"] {
+  stroke-width: 1.75;
+}
+
+/* One keyboard-focus ring for hand-made controls. Primitives draw their own
+   ring (focus-visible:ring-2 ring-accent/50) and switch this outline off. */
+@layer base {
+  :focus-visible {
+    outline: 2px solid color-mix(in oklab, var(--theme-accent) 50%, transparent);
+    outline-offset: 1px;
+  }
+}
+
+/* Vibrancy: main/index.ts gives the main and Settings windows a transparent
+   background over the macOS sidebar material. Windows with a translucent
+   sidebar (the icon rail and Settings' list carry data-vibrant-sidebar) let it
+   show through: the page itself turns transparent, the content area stays
+   opaque, and the chrome (title bar, tab strip, sidebar, status bar) takes the
+   translucent sidebar colour. Popovers, dialogs and terminals keep their own
+   opaque backgrounds. */
+body:has([data-vibrant-sidebar]) {
+  background: transparent;
+  --chrome-opacity: var(--sidebar-opacity);
+}
+.terminal-surface {
+  --chrome-opacity: 100%;
+}
+body:has([data-vibrant-sidebar]) main,
+body:has([data-vibrant-sidebar]) [data-opaque-content] {
+  background: var(--bg);
 }
 
 /* Native window dragging (traffic-light-safe title bars). Toolbar sets

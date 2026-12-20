@@ -1,9 +1,14 @@
 /**
  * Local filesystem browsing for the left pane. Pure Node fs — no shell.
+ * Deleting moves items to the Bin (shell.trashItem) so a slip is recoverable.
  */
 import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
+
+import { shell } from "electron";
+
+import { mapLimit } from "./concurrency.js";
 
 import type { DirListing, FsEntry, LocalRoots } from "@shared/ipc-contract";
 
@@ -18,13 +23,16 @@ function formatMode(mode: number): string {
   return out;
 }
 
+/** Cap on concurrent lstat calls while listing a folder. */
+const LIST_STAT_CONCURRENCY = 64;
+
 export class LocalFsService {
   async list(dirPath?: string): Promise<DirListing> {
     const target = dirPath && dirPath.trim() ? dirPath : os.homedir();
     const dirents = await fs.readdir(target, { withFileTypes: true });
-    const entries: FsEntry[] = [];
 
-    for (const dirent of dirents) {
+    // lstat every entry concurrently (capped) rather than one at a time: big folders list much faster.
+    const results = await mapLimit(dirents, LIST_STAT_CONCURRENCY, async (dirent): Promise<FsEntry | null> => {
       const fullPath = path.join(target, dirent.name);
       try {
         const stat = await fs.lstat(fullPath);
@@ -32,13 +40,12 @@ export class LocalFsService {
         let isDir = dirent.isDirectory();
         if (isSymlink) {
           try {
-            const real = await fs.stat(fullPath);
-            isDir = real.isDirectory();
+            isDir = (await fs.stat(fullPath)).isDirectory();
           } catch {
             // Broken symlink — treat as file.
           }
         }
-        entries.push({
+        return {
           name: dirent.name,
           path: fullPath,
           isDir,
@@ -46,13 +53,14 @@ export class LocalFsService {
           mtime: stat.mtimeMs,
           permissions: formatMode(stat.mode),
           symlink: isSymlink,
-        });
+        };
       } catch {
         // Unreadable entry (permissions) — skip it rather than failing the listing.
+        return null;
       }
-    }
+    });
 
-    return { path: target, entries };
+    return { path: target, entries: results.filter((e): e is FsEntry => e !== null) };
   }
 
   async roots(): Promise<LocalRoots> {
@@ -89,11 +97,17 @@ export class LocalFsService {
     await fs.rename(from, to);
   }
 
-  async delete(targetPath: string, isDir: boolean): Promise<void> {
-    if (isDir) {
-      await fs.rm(targetPath, { recursive: true, force: true });
-    } else {
-      await fs.unlink(targetPath);
+  /**
+   * Moves a file or folder to the Bin. Never falls back to a permanent delete:
+   * if the Bin refuses (e.g. a volume without one), the user gets an error
+   * rather than losing the item for good. `isDir` is kept for the IPC shape.
+   */
+  async delete(targetPath: string, _isDir: boolean): Promise<void> {
+    try {
+      await shell.trashItem(targetPath);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new Error(`Couldn't move "${path.basename(targetPath)}" to the Bin, so it wasn't deleted (${reason})`);
     }
   }
 }

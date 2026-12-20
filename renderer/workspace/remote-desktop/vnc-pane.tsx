@@ -53,16 +53,23 @@ function formatStats({ width, height, bytesPerSecond }: { width: number; height:
   return ` · ${width}×${height} · ${rate}`;
 }
 
-export function VncPane({ session }: { session: SessionInfo }) {
+/**
+ * `isVisible` is false while the tab is hidden: the stats readout stops
+ * ticking then (it re-rendered the pane every second). noVNC has no cheap
+ * "don't draw" switch, so the framebuffer itself keeps updating; vnc:ack
+ * backpressure (vnc-channel.ts) bounds how far it can fall behind.
+ */
+export function VncPane({ session, isVisible = true }: { session: SessionInfo; isVisible?: boolean }) {
   const containerRef = React.useRef<HTMLDivElement>(null);
+  const isVisibleRef = React.useRef(isVisible);
+  isVisibleRef.current = isVisible;
   const rfbRef = React.useRef<RFB | null>(null);
   const [attempt, setAttempt] = React.useState(0);
   const [status, setStatus] = React.useState<Status>({ state: "connecting" });
   // Toolbar toggles start from Settings › Remote Desktop and then apply to this viewer only.
-  const remotePrefs = usePreferences().remoteDesktop;
+  const shareClipboard = usePreferences((p) => p.remoteDesktop.vncShareClipboard);
   const [scale, setScale] = React.useState(() => getPreferences().remoteDesktop.vncFitToWindow);
   const [viewOnly, setViewOnly] = React.useState(() => getPreferences().remoteDesktop.vncViewOnly);
-  const shareClipboard = remotePrefs.vncShareClipboard;
   const [prompt, setPrompt] = React.useState({ username: session.username, password: "" });
   const [stats, setStats] = React.useState({ width: 0, height: 0, bytesPerSecond: 0 });
 
@@ -79,6 +86,10 @@ export function VncPane({ session }: { session: SessionInfo }) {
     const container = containerRef.current;
     let lastBytes = 0;
     const statsTimer = window.setInterval(() => {
+      if (!isVisibleRef.current) {
+        lastBytes = channel.bytesReceived;
+        return;
+      }
       const canvas = container.querySelector("canvas");
       setStats({
         width: canvas?.width ?? 0,
@@ -220,11 +231,11 @@ export function VncPane({ session }: { session: SessionInfo }) {
       </div>
 
       {/* Always dark, like terminals: .terminal-surface re-seeds the theme tokens so overlay buttons stay readable. */}
-      <div className="terminal-surface flex-1 min-h-0 relative bg-[#10171d]">
+      <div className="terminal-surface flex-1 min-h-0 relative bg-[var(--bg-secondary)]">
         <div ref={containerRef} className="absolute inset-0" />
 
         {status.state === "connecting" && (
-          <div className="absolute inset-0 flex items-center justify-center gap-2 text-sm text-[#93a1a1]">
+          <div className="absolute inset-0 flex items-center justify-center gap-2 text-sm text-secondary">
             <Loader2Icon className="size-4 animate-spin" aria-hidden="true" />
             Connecting…
           </div>
@@ -233,10 +244,10 @@ export function VncPane({ session }: { session: SessionInfo }) {
         {status.state === "credentials" && (
           <form
             onSubmit={submitCredentials}
-            className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-80 flex flex-col gap-3 rounded-card border border-separator bg-[var(--bg)] p-4 shadow-xl"
+            className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-80 flex flex-col gap-3 rounded-card border border-separator bg-bg p-4 shadow-xl"
           >
             <p className="text-sm font-medium text-primary">Log in to {session.host}</p>
-            {status.failed && <p className="text-xs text-support-red">That login didn&apos;t work. Try again.</p>}
+            {status.failed && <p role="alert" className="text-xs text-destructive">That login didn&apos;t work. Try again.</p>}
             {status.types.includes("username") && (
               <label className="flex flex-col gap-1 text-xs text-secondary">
                 Username
@@ -263,8 +274,8 @@ export function VncPane({ session }: { session: SessionInfo }) {
         )}
 
         {status.state === "disconnected" && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#10171d]/90">
-            <Text color="secondary" className="text-[#c5ced6]">
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[var(--bg-secondary)]/90">
+            <Text color="secondary" className="select-text">
               {status.message ?? "Disconnected"}
             </Text>
             <Button variant="filled" size="small" className="gap-1.5" onClick={() => setAttempt((n) => n + 1)}>

@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 
-import { parseSshConfig } from "./ssh-config-parser.js";
+import { parseSshConfig, suggestAuthType } from "./ssh-config-parser.js";
 
 const HOME = "/Users/test";
 
@@ -117,3 +117,26 @@ host host1
     ]);
   });
 });
+
+describe("suggestAuthType", () => {
+  const parse = (body: string) => parseSshConfig(`Host h\n${body}`, "/home/me")[0];
+
+  it("suggests agent when IdentityAgent names one (1Password, SSH_AUTH_SOCK), even with an IdentityFile", () => {
+    const host = parse('  IdentityAgent "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"\n  IdentityFile ~/.ssh/id_ed25519');
+    expect(host.identityAgent).toContain("1password");
+    expect(suggestAuthType(host, false)).toBe("agent");
+    expect(suggestAuthType(parse("  IdentityAgent SSH_AUTH_SOCK"), false)).toBe("agent");
+  });
+
+  it("suggests key for an IdentityFile without an agent", () => {
+    expect(suggestAuthType(parse("  IdentityFile ~/.ssh/id_rsa"), true)).toBe("key");
+  });
+
+  it("with neither, suggests agent only when one is running, and never when IdentityAgent is none", () => {
+    expect(suggestAuthType(parse("  User me"), true)).toBe("agent");
+    expect(suggestAuthType(parse("  User me"), false)).toBe("password");
+    expect(suggestAuthType(parse("  IdentityAgent none"), true)).toBe("password");
+    expect(suggestAuthType(parse("  IdentityAgent none\n  IdentityFile ~/.ssh/k"), true)).toBe("key");
+  });
+});
+

@@ -6,6 +6,7 @@
 import * as React from "react";
 import { TerminalSquareIcon, FolderIcon, ArrowLeftRightIcon, WrenchIcon, ServerIcon } from "lucide-react";
 import { cn } from "@renderer/lib/cn";
+import { focusRing } from "@renderer/lib/ui";
 
 export type SidebarView = "sessions" | "files" | "tunnels" | "tools" | "servers";
 
@@ -31,6 +32,9 @@ export function IconRail({ view, collapsed, onSelect }: IconRailProps) {
   return (
     <nav
       aria-label="Sidebar views"
+      // Marks this window as showing vibrancy: styles.css makes the chrome (this rail, the sidebar,
+      // title bar) translucent over the window's sidebar material and keeps <main> opaque.
+      data-vibrant-sidebar=""
       className="flex flex-col items-center gap-1 w-14 shrink-0 py-2 bg-chrome border-r border-separator"
     >
       {ITEMS.map(({ id, label, icon: Icon }) => {
@@ -45,6 +49,7 @@ export function IconRail({ view, collapsed, onSelect }: IconRailProps) {
             onClick={() => onSelect(id)}
             className={cn(
               "flex size-10 items-center justify-center rounded-medium transition-colors",
+              focusRing,
               active ? "bg-accent/15 text-accent" : "text-secondary hover:bg-control-subtle hover:text-primary",
             )}
           >

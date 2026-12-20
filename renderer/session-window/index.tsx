@@ -3,9 +3,10 @@ import ReactDOM from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { TooltipProvider, Toaster } from "@renderer/lib/ui";
 import { SessionWindowView } from "./session-window-view";
+import { QUERY_DEFAULTS } from "@renderer/lib/query-defaults";
 import "../styles.css";
 
-const queryClient = new QueryClient();
+const queryClient = new QueryClient({ defaultOptions: { queries: QUERY_DEFAULTS } });
 
 const rootElement = document.getElementById("root");
 if (!rootElement) {

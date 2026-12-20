@@ -6,14 +6,17 @@
  * transfers; deletions are simple one-shot operations with no meaningful
  * progress to track.
  */
+import * as nodePath from "path";
 import * as path from "path/posix";
 
 import { logger } from "../logger.js";
 
 import { activityLog } from "./activity-log.js";
+import { createLimiter, mapLimit } from "./concurrency.js";
 import { emitToRenderer } from "./ipc-emitter.js";
 import { localFsService } from "./local-fs.js";
 import { notify } from "./notification-service.js";
+import { isSafeEntryName, isSafeRelPath, resolveLocalInside, resolveRemoteInside } from "./path-containment.js";
 import { sessionManager } from "./session-manager.js";
 import { looksLikeTextByName, PREVIEW_MAX_BYTES, toTextPreview } from "./text-utils.js";
 import { transferManager } from "./transfer-manager.js";
@@ -152,12 +155,55 @@ export function computeSyncPlan(
   return plan.sort((a, b) => a.relPath.localeCompare(b.relPath));
 }
 
+/** Sync entries executed at once (transfers still also queue per session in TransferManager). */
+export const SYNC_POOL_SIZE = 3;
+/** Folders listed at once while walking either tree. */
+export const SYNC_WALK_CONCURRENCY = 8;
+
+const SYNC_ACTIONS = new Set<SyncPlanEntry["action"]>(["upload", "download", "delete-local", "delete-remote", "conflict"]);
+
+/**
+ * Plan entries come back from the renderer, so each is re-validated: a known
+ * action and a relative path whose segments are all plain names. The real
+ * containment check happens again when the path is joined onto a root.
+ */
+export function validatePlanEntry(raw: unknown): SyncPlanEntry {
+  if (typeof raw !== "object" || raw === null) throw new Error("Invalid sync entry");
+  const entry = raw as Partial<SyncPlanEntry>;
+  if (typeof entry.relPath !== "string" || !isSafeRelPath(entry.relPath)) {
+    throw new Error(`Refusing unsafe sync path "${String(entry.relPath)}"`);
+  }
+  if (typeof entry.action !== "string" || !SYNC_ACTIONS.has(entry.action)) {
+    throw new Error(`Invalid sync action for "${entry.relPath}"`);
+  }
+  return {
+    relPath: entry.relPath,
+    action: entry.action,
+    size: typeof entry.size === "number" && entry.size >= 0 ? entry.size : 0,
+    detail: typeof entry.detail === "string" ? entry.detail : "",
+    canDiff: entry.canDiff === true,
+  };
+}
+
+interface RunState {
+  canceled: boolean;
+  transferIds: Set<string>;
+}
+
+class SyncCanceledError extends Error {
+  constructor() {
+    super("Sync canceled");
+  }
+}
+
 export class SyncManager {
+  private runs = new Map<string, RunState>();
+
   async plan(request: SyncPlanRequest): Promise<SyncPlanResult> {
     const session = sessionManager.get(request.sessionId);
     const [localEntries, remoteEntries] = await Promise.all([
-      this.walkLocal(request.localRoot, ""),
-      this.walkRemote(session, request.remoteRoot, ""),
+      this.walkLocal(request.localRoot),
+      this.walkRemote(session, request.remoteRoot),
     ]);
     const entries = computeSyncPlan(localEntries, remoteEntries, {
       mode: request.mode,
@@ -169,8 +215,8 @@ export class SyncManager {
   /** Fetches both sides' full text for one plan entry, on demand, for the plan-preview's "view diff" option. */
   async diffEntry(request: SyncDiffRequest): Promise<SyncDiffResult> {
     const session = sessionManager.get(request.sessionId);
-    const localPath = path.join(request.localRoot, request.relPath);
-    const remotePath = path.join(request.remoteRoot, request.relPath);
+    const localPath = resolveLocalInside(request.localRoot, request.relPath);
+    const remotePath = resolveRemoteInside(request.remoteRoot, request.relPath);
     const [localBuffer, remoteBuffer] = await Promise.all([
       localFsService.readFile(localPath, PREVIEW_MAX_BYTES),
       session.readFile(remotePath, PREVIEW_MAX_BYTES),
@@ -178,31 +224,62 @@ export class SyncManager {
     return { local: toTextPreview(localBuffer), remote: toTextPreview(remoteBuffer) };
   }
 
+  /** Stops scheduling more entries of a running sync:execute and cancels its in-flight transfers. */
+  cancel(syncId: string): void {
+    const run = this.runs.get(syncId);
+    if (!run) return;
+    run.canceled = true;
+    for (const transferId of run.transferIds) transferManager.cancel(transferId);
+  }
+
   async execute(request: SyncExecuteRequest): Promise<SyncExecuteResult> {
     const session = sessionManager.get(request.sessionId);
-    const total = request.entries.length;
+    const entries = request.entries;
+    const total = entries.length;
+    const syncId = request.syncId;
+    const run: RunState = { canceled: false, transferIds: new Set() };
+    if (syncId) {
+      if (this.runs.has(syncId)) throw new Error(`A sync with id ${syncId} is already running`);
+      this.runs.set(syncId, run);
+    }
     let completed = 0;
     const failed: SyncExecuteResult["failed"] = [];
+    // One mkdir per folder per run, shared by every entry that needs it.
+    const ensured = new Map<string, Promise<void>>();
 
-    for (const entry of request.entries) {
-      try {
-        await this.executeEntry(session, request.localRoot, request.remoteRoot, entry);
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        logger.warn("sync-manager", "Sync entry failed", { relPath: entry.relPath, message });
-        failed.push({ relPath: entry.relPath, message });
-      }
-      completed++;
-      emitToRenderer(IPC.sync.progress, {
-        completed,
-        total,
-        relPath: entry.relPath,
-      } satisfies SyncProgressEvent);
+    try {
+      await mapLimit(entries, SYNC_POOL_SIZE, async (raw) => {
+        if (run.canceled) return;
+        const relPath = typeof (raw as SyncPlanEntry)?.relPath === "string" ? (raw as SyncPlanEntry).relPath : "?";
+        try {
+          const entry = validatePlanEntry(raw);
+          await this.executeEntry(session, request.localRoot, request.remoteRoot, entry, run, ensured);
+        } catch (err) {
+          if (err instanceof SyncCanceledError || run.canceled) return;
+          const message = err instanceof Error ? err.message : String(err);
+          logger.warn("sync-manager", "Sync entry failed", { relPath, message });
+          failed.push({ relPath, message });
+        }
+        completed++;
+        emitToRenderer(IPC.sync.progress, {
+          completed,
+          total,
+          relPath,
+          ...(syncId ? { syncId } : {}),
+        } satisfies SyncProgressEvent);
+      });
+    } finally {
+      if (syncId) this.runs.delete(syncId);
     }
 
     // One summary per sync run rather than one per file — the individual
     // transfers that make it up run silently (see runTransfer below).
-    if (total > 0) {
+    if (run.canceled) {
+      const message = `Sync canceled after ${completed} of ${total} item(s)`;
+      activityLog
+        .record("sync-done", message)
+        .catch((err) => logger.warn("sync-manager", "Failed to record activity log entry", err));
+    } else if (total > 0) {
       if (failed.length > 0) {
         const message = `Sync finished with ${failed.length} of ${total} item(s) failed`;
         activityLog
@@ -218,7 +295,7 @@ export class SyncManager {
       }
     }
 
-    return { completed, total, failed };
+    return { completed, total, failed, ...(run.canceled ? { canceled: true } : {}) };
   }
 
   private async executeEntry(
@@ -226,18 +303,22 @@ export class SyncManager {
     localRoot: string,
     remoteRoot: string,
     entry: SyncPlanEntry,
+    run: RunState,
+    ensured: Map<string, Promise<void>>,
   ): Promise<void> {
-    const localPath = path.join(localRoot, entry.relPath);
-    const remotePath = path.join(remoteRoot, entry.relPath);
+    const localPath = resolveLocalInside(localRoot, entry.relPath);
+    const remotePath = resolveRemoteInside(remoteRoot, entry.relPath);
 
     switch (entry.action) {
       case "upload":
-        await this.ensureRemoteDir(session, path.dirname(remotePath));
-        await this.runTransfer("upload", session, localPath, remotePath, entry);
+        await this.ensureDir(ensured, `r:${path.dirname(remotePath)}`, () => session.mkdir(path.dirname(remotePath)));
+        await this.runTransfer("upload", session, localPath, remotePath, entry, run);
         return;
       case "download":
-        await this.ensureLocalDir(path.dirname(localPath));
-        await this.runTransfer("download", session, localPath, remotePath, entry);
+        await this.ensureDir(ensured, `l:${nodePath.dirname(localPath)}`, () =>
+          localFsService.mkdir(nodePath.dirname(localPath)),
+        );
+        await this.runTransfer("download", session, localPath, remotePath, entry, run);
         return;
       case "delete-local":
         await localFsService.delete(localPath, false);
@@ -250,13 +331,25 @@ export class SyncManager {
     }
   }
 
+  /** Best-effort — a real permission/network error still surfaces from the transfer that follows. */
+  private ensureDir(ensured: Map<string, Promise<void>>, key: string, make: () => Promise<void>): Promise<void> {
+    let pending = ensured.get(key);
+    if (!pending) {
+      pending = make().catch(() => undefined);
+      ensured.set(key, pending);
+    }
+    return pending;
+  }
+
   private async runTransfer(
     direction: "upload" | "download",
     session: BaseSession,
     localPath: string,
     remotePath: string,
     entry: SyncPlanEntry,
+    run: RunState,
   ): Promise<void> {
+    if (run.canceled) throw new SyncCanceledError();
     const { transferId, done } = transferManager.startTracked(
       direction,
       session.info.sessionId,
@@ -264,6 +357,7 @@ export class SyncManager {
       remotePath,
       { silent: true },
     );
+    run.transferIds.add(transferId);
     const item: TransferItem = {
       transferId,
       sessionId: session.info.sessionId,
@@ -278,54 +372,56 @@ export class SyncManager {
     };
     emitToRenderer(IPC.transfer.queued, item);
 
-    const result = await done;
-    if (!result.ok) throw new Error(result.message ?? "Transfer failed");
-  }
-
-  /** Best-effort — a real permission/network error still surfaces from the transfer/delete call that follows. */
-  private async ensureRemoteDir(session: BaseSession, dirPath: string): Promise<void> {
     try {
-      await session.mkdir(dirPath);
-    } catch {
-      // See doc comment above.
+      const result = await done;
+      if (result.canceled && run.canceled) throw new SyncCanceledError();
+      if (!result.ok) throw new Error(result.message ?? "Transfer failed");
+    } finally {
+      run.transferIds.delete(transferId);
     }
   }
 
-  private async ensureLocalDir(dirPath: string): Promise<void> {
-    try {
-      await localFsService.mkdir(dirPath);
-    } catch {
-      // See ensureRemoteDir.
-    }
-  }
-
-  private async walkLocal(root: string, relBase: string): Promise<SyncFileEntry[]> {
-    const listing = await localFsService.list(path.join(root, relBase));
+  private async walkLocal(root: string): Promise<SyncFileEntry[]> {
     const results: SyncFileEntry[] = [];
-    for (const entry of listing.entries) {
-      const relPath = relBase ? path.join(relBase, entry.name) : entry.name;
-      // Don't recurse into symlinked directories — a self- or mutually-referential
-      // symlink chain would otherwise recurse forever.
-      if (entry.isDir && !entry.symlink) {
-        results.push(...(await this.walkLocal(root, relPath)));
-      } else if (!entry.isDir) {
-        results.push({ relPath, size: entry.size, mtime: entry.mtime });
+    const limit = createLimiter(SYNC_WALK_CONCURRENCY);
+    const visit = async (relBase: string): Promise<void> => {
+      const listing = await limit(() => localFsService.list(relBase ? resolveLocalInside(root, relBase) : root));
+      const subdirs: string[] = [];
+      for (const entry of listing.entries) {
+        if (!isSafeEntryName(entry.name)) continue;
+        const relPath = relBase ? `${relBase}/${entry.name}` : entry.name;
+        // Don't recurse into symlinked directories — a self- or mutually-referential
+        // symlink chain would otherwise recurse forever.
+        if (entry.isDir && !entry.symlink) subdirs.push(relPath);
+        else if (!entry.isDir) results.push({ relPath, size: entry.size, mtime: entry.mtime });
       }
-    }
+      await Promise.all(subdirs.map(visit));
+    };
+    await visit("");
     return results;
   }
 
-  private async walkRemote(session: BaseSession, root: string, relBase: string): Promise<SyncFileEntry[]> {
-    const listing = await session.list(relBase ? path.join(root, relBase) : root);
+  private async walkRemote(session: BaseSession, root: string): Promise<SyncFileEntry[]> {
     const results: SyncFileEntry[] = [];
-    for (const entry of listing.entries) {
-      const relPath = relBase ? path.join(relBase, entry.name) : entry.name;
-      if (entry.isDir && !entry.symlink) {
-        results.push(...(await this.walkRemote(session, root, relPath)));
-      } else if (!entry.isDir) {
-        results.push({ relPath, size: entry.size, mtime: entry.mtime });
+    const limit = createLimiter(SYNC_WALK_CONCURRENCY);
+    const visit = async (relBase: string): Promise<void> => {
+      const listing = await limit(() => session.list(relBase ? resolveRemoteInside(root, relBase) : root));
+      const subdirs: string[] = [];
+      for (const entry of listing.entries) {
+        // Server-supplied names: one called "../x" must never become a path outside the roots.
+        if (!isSafeEntryName(entry.name)) {
+          if (entry.name !== "." && entry.name !== "..") {
+            logger.warn("sync-manager", "Skipping remote entry with an unsafe name", { name: entry.name });
+          }
+          continue;
+        }
+        const relPath = relBase ? `${relBase}/${entry.name}` : entry.name;
+        if (entry.isDir && !entry.symlink) subdirs.push(relPath);
+        else if (!entry.isDir) results.push({ relPath, size: entry.size, mtime: entry.mtime });
       }
-    }
+      await Promise.all(subdirs.map(visit));
+    };
+    await visit("");
     return results;
   }
 }

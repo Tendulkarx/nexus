@@ -5,6 +5,9 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { ConnectionProfile, JumpHost } from "@shared/ipc-contract";
 
 vi.mock("electron", () => ({ dialog: { showMessageBox: vi.fn() } }));
+vi.mock("../app-settings-store.js", () => ({
+  appSettingsStore: { getPreferences: vi.fn(async () => ({ sessions: { keepaliveSeconds: 0 } })) },
+}));
 
 const knownHostsStore = { get: vi.fn(), trust: vi.fn() };
 vi.mock("../known-hosts-store.js", () => ({
@@ -22,9 +25,12 @@ class FakeSftpClient {
     forwardIn: vi.fn(),
     unforwardIn: vi.fn(),
     on: vi.fn(),
+    once: vi.fn(),
+    emit: vi.fn(),
     removeListener: vi.fn(),
     shell: vi.fn(),
     end: vi.fn(),
+    sftp: vi.fn(),
   };
   getConnection: ReturnType<typeof vi.fn>;
   getSftpChannel: ReturnType<typeof vi.fn>;
@@ -73,6 +79,14 @@ class FakeJumpClient extends EventEmitter {
   }
 }
 vi.mock("ssh2", () => ({ Client: FakeJumpClient }));
+
+const x11 = { findLocalDisplay: vi.fn(async () => null as string | null) };
+vi.mock("../x11.js", () => ({
+  findLocalDisplay: () => x11.findLocalDisplay(),
+  parseDisplay: vi.fn(() => null),
+  cookieFor: vi.fn(),
+  attachX11Forwarding: vi.fn(),
+}));
 
 const { SshSession } = await import("./ssh-session.js");
 
@@ -234,5 +248,41 @@ describe("SshSession", () => {
       /doesn't offer SFTP/,
     );
     expect(FakeSftpClient.instances[0].client.end).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops the connection if reading the home folder fails after sign-in", async () => {
+    const pending = SshSession.connect("s1", makeProfile(), "pw");
+    FakeSftpClient.instances[0]?.cwd.mockRejectedValueOnce(new Error("realpath failed"));
+    await expect(pending).rejects.toThrow("realpath failed");
+    expect(FakeSftpClient.instances[0]!.client.end).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the session (without X11) if setting up X11 forwarding throws", async () => {
+    x11.findLocalDisplay.mockRejectedValueOnce(new Error("launchctl exploded"));
+    const session = await SshSession.connect("s1", makeProfile({ x11Forward: true }), "pw");
+    expect(session.info.kind).toBe("file");
+    expect(FakeSftpClient.instances[0]!.client.end).not.toHaveBeenCalled();
+  });
+
+  it("runs each download on its own SFTP channel and closes it afterwards", async () => {
+    const session = await SshSession.connect("s1", makeProfile(), "pw");
+    const channel = {
+      fastGet: vi.fn((_src: string, dst: string, _opts: unknown, cb: (err?: Error) => void) => {
+        void import("fs/promises").then((fsp) => fsp.writeFile(dst, "data").then(() => cb()));
+      }),
+      end: vi.fn(),
+    };
+    FakeSftpClient.instances[0]!.client.sftp.mockImplementation((cb: (err: undefined, ch: unknown) => void) => cb(undefined, channel));
+    const os = await import("os");
+    const fsp = await import("fs/promises");
+    const pathMod = await import("path");
+    const dir = await fsp.mkdtemp(pathMod.join(os.tmpdir(), "nexus-ssh-dl-"));
+    try {
+      await session.download("/r/f", pathMod.join(dir, "f"), () => {}, new AbortController().signal);
+      expect(await fsp.readFile(pathMod.join(dir, "f"), "utf-8")).toBe("data");
+      expect(channel.end).toHaveBeenCalled();
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
   });
 });

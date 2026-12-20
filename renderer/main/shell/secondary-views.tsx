@@ -1,9 +1,17 @@
 /**
- * Sidebar views other than Sessions. Tunnels reuses the existing per-session
- * PortForwardPanel; Files falls back to a note when no file session is
- * active; Tools opens tool tabs. Servers lives in servers-sidebar.tsx.
+ * Sidebar views other than Sessions. Tunnels shows the active SSH session's
+ * forwards and its connection's saved tunnels (or, with no SSH session
+ * active, lets you pick a connection to manage its saved tunnels); Files
+ * falls back to a note when no file session is active; Tools opens tool
+ * tabs. Servers lives in servers-sidebar.tsx.
  */
+import * as React from "react";
 import type { ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue, focusRing } from "@renderer/lib/ui";
+import { cn } from "@renderer/lib/cn";
+import { ipc } from "@renderer/lib/ipc";
+import { isSshBased } from "@shared/protocols";
 import { PortForwardPanel } from "@renderer/workspace/port-forwards/port-forward-panel";
 import { getSession } from "@renderer/lib/sessions";
 import { useOpenSessions } from "@renderer/lib/open-sessions-store";
@@ -25,17 +33,50 @@ function Note({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
+/** With no SSH session active: choose a connection and manage its saved tunnels. */
+function SavedTunnelsPicker() {
+  const connectionsQuery = useQuery({ queryKey: ["connections"], queryFn: () => ipc.connections.list() });
+  const sshProfiles = (connectionsQuery.data?.profiles ?? []).filter(
+    (p) => isSshBased(p.protocol) && p.protocol !== "mosh",
+  );
+  const [profileId, setProfileId] = React.useState<string | null>(null);
+  const selected = sshProfiles.find((p) => p.id === profileId)?.id ?? null;
+  return (
+    <div className="h-full flex flex-col min-h-0">
+      <Note title="No SSH session selected">
+        Open an SSH or SFTP session to start local, remote or SOCKS forwards through it. Tunnels saved on a connection
+        start when it connects.
+      </Note>
+      {sshProfiles.length > 0 && (
+        <div className="px-3 pb-2">
+          <Select value={selected ?? undefined} onValueChange={setProfileId}>
+            <SelectTrigger size="small" className="w-full" aria-label="Connection whose saved tunnels to show">
+              <SelectValue placeholder="Saved tunnels for…" />
+            </SelectTrigger>
+            <SelectContent>
+              {sshProfiles.map((p) => (
+                <SelectItem key={p.id} value={p.id}>
+                  {p.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      )}
+      {selected && (
+        <div className="flex-1 min-h-0 border-t border-separator">
+          <PortForwardPanel profileId={selected} />
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function TunnelsSidebar() {
   const session = useActiveSession();
   // Same condition WorkspaceView uses for its forwards panel: only SSH-backed file sessions can forward.
-  if (!session || session.kind !== "file" || !session.supportsTerminal) {
-    return (
-      <Note title="No SSH session selected">
-        Open an SSH or SFTP session tab to start local (-L) or remote (-R) forwards through it.
-      </Note>
-    );
-  }
-  return <PortForwardPanel sessionId={session.sessionId} />;
+  if (!session || session.kind !== "file" || !session.supportsTerminal) return <SavedTunnelsPicker />;
+  return <PortForwardPanel key={session.sessionId} sessionId={session.sessionId} />;
 }
 
 /**
@@ -59,7 +100,7 @@ export function ToolsSidebar() {
             key={id}
             type="button"
             onClick={() => openTool(id)}
-            className="flex items-start gap-2.5 rounded-medium px-2 py-2 text-left hover:bg-control-subtle"
+            className={cn("flex items-start gap-2.5 rounded-medium px-2 py-2 text-left hover:bg-control-subtle", focusRing)}
           >
             <Icon className="mt-0.5 size-4 shrink-0 text-secondary" aria-hidden="true" />
             <span className="flex flex-col">

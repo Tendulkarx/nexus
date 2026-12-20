@@ -41,10 +41,16 @@ export interface AppPreferences {
     keepaliveSeconds: number;
     /** Ask before a terminal joins multi-exec (typing to several sessions). */
     warnBeforeMultiExec: boolean;
+    /** Ask before quitting while sessions are open or transfers are running. */
+    confirmBeforeQuit: boolean;
+    /** Ask before closing a tab or window that has a live session. */
+    confirmCloseLiveSessions: boolean;
   };
   files: {
     /** Where the Files sidebar saves downloads; empty means ~/Downloads. */
     downloadDir: string;
+    /** Show names starting with "." in the file panes (⇧⌘. toggles it). */
+    showHiddenFiles: boolean;
   };
   remoteDesktop: {
     vncFitToWindow: boolean;
@@ -83,8 +89,14 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
     copyOnSelect: false,
   },
   localShell: { shell: "", startDir: "" },
-  sessions: { sshOpensOn: "terminal", keepaliveSeconds: 15, warnBeforeMultiExec: true },
-  files: { downloadDir: "" },
+  sessions: {
+    sshOpensOn: "terminal",
+    keepaliveSeconds: 15,
+    warnBeforeMultiExec: true,
+    confirmBeforeQuit: true,
+    confirmCloseLiveSessions: true,
+  },
+  files: { downloadDir: "", showHiddenFiles: false },
   remoteDesktop: { vncFitToWindow: true, vncViewOnly: false, vncShareClipboard: true },
   highlight: { enabled: true, rules: DEFAULT_HIGHLIGHT_RULES },
   shortcuts: DEFAULT_SHORTCUTS,
@@ -177,8 +189,13 @@ export function normalizePreferences(input: unknown, base: AppPreferences = DEFA
       sshOpensOn: oneOf(s.sshOpensOn, ["terminal", "files"] as const, base.sessions.sshOpensOn),
       keepaliveSeconds: num(s.keepaliveSeconds, base.sessions.keepaliveSeconds, PREFERENCE_LIMITS.keepaliveSeconds),
       warnBeforeMultiExec: bool(s.warnBeforeMultiExec, base.sessions.warnBeforeMultiExec),
+      confirmBeforeQuit: bool(s.confirmBeforeQuit, base.sessions.confirmBeforeQuit),
+      confirmCloseLiveSessions: bool(s.confirmCloseLiveSessions, base.sessions.confirmCloseLiveSessions),
     },
-    files: { downloadDir: pathOrEmpty(f.downloadDir, base.files.downloadDir) },
+    files: {
+      downloadDir: pathOrEmpty(f.downloadDir, base.files.downloadDir),
+      showHiddenFiles: bool(f.showHiddenFiles, base.files.showHiddenFiles),
+    },
     remoteDesktop: {
       vncFitToWindow: bool(r.vncFitToWindow, base.remoteDesktop.vncFitToWindow),
       vncViewOnly: bool(r.vncViewOnly, base.remoteDesktop.vncViewOnly),

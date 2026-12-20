@@ -4,6 +4,7 @@
 #include "display_session.h"
 
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 // ── NexusDisplayNSView ───────────────────────────────────────────────────
@@ -13,12 +14,18 @@
 // is what gets us native input handling for free — no synthetic event relay
 // from the Electron renderer.
 @interface NexusDisplayNSView : NSView
-@property(nonatomic, assign) nexus::InputSink* backend;  // not owned — the session's RdpBackend
-- (void)presentFrameBGRA:(const uint8_t*)bgra width:(int)width height:(int)height;
+// Holds a reference to the backend's input side. Cleared synchronously (on
+// the main thread, where every Cocoa event handler below also runs) before
+// the session drops the backend, so input can never reach a freed object;
+// and because it's a shared_ptr, even a late event finds a live backend that
+// simply drops input once stopped.
+- (void)setInputSink:(std::shared_ptr<nexus::InputSink>)sink;
+- (void)presentFrame:(NSData*)pixels width:(int)width height:(int)height;
 @end
 
 @implementation NexusDisplayNSView {
   CGImageRef _lastFrame;
+  std::shared_ptr<nexus::InputSink> _input;
 }
 
 - (instancetype)initWithFrame:(NSRect)frameRect {
@@ -34,24 +41,19 @@
   if (_lastFrame) CGImageRelease(_lastFrame);
 }
 
+- (void)setInputSink:(std::shared_ptr<nexus::InputSink>)sink {
+  _input = std::move(sink);
+}
+
 - (BOOL)acceptsFirstResponder {
   return YES;
 }
 
-- (void)presentFrameBGRA:(const uint8_t*)bgra width:(int)width height:(int)height {
-  // Called on the main thread (see DisplaySession::Connect's dispatch_async
-  // wrapping) — safe to touch AppKit/CoreAnimation here.
-  //
-  // The data provider must own a copy of the pixel bytes: CoreAnimation can
-  // defer actually reading `layer.contents` until a later commit (not
-  // synchronously during this call), so a provider built from a bare,
-  // caller-owned pointer (CGDataProviderCreateWithData with no release
-  // callback) can end up reading memory that's already been freed by then.
-  // Wrapping the bytes in NSData first and building the provider from that
-  // (CGDataProviderCreateWithCFData) makes the provider retain its own copy
-  // for exactly as long as it's needed.
-  NSData* data = [NSData dataWithBytes:bgra length:static_cast<NSUInteger>(width) * height * 4];
-  CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
+- (void)presentFrame:(NSData*)pixels width:(int)width height:(int)height {
+  // Main thread only. The data provider retains `pixels` for as long as
+  // CoreAnimation needs it (it may read layer.contents after this returns).
+  if (pixels.length < static_cast<NSUInteger>(width) * height * 4) return;
+  CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)pixels);
   CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
   CGImageRef image = CGImageCreate(width, height, 8, 32, static_cast<size_t>(width) * 4, colorSpace,
                                     kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst, provider, nullptr, NO,
@@ -85,27 +87,26 @@
 }
 
 - (void)forwardMouse:(NSEvent*)event buttonMask:(int)buttonMask {
-  if (!self.backend) return;
+  std::shared_ptr<nexus::InputSink> input = _input;
+  if (!input) return;
   NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-  // Cocoa's origin is bottom-left; RFB's is top-left.
+  // Cocoa's origin is bottom-left; RDP's is top-left.
   int x = static_cast<int>(p.x);
   int y = static_cast<int>(self.bounds.size.height - p.y);
-  self.backend->SendPointerEvent(x, y, buttonMask);
+  input->SendPointerEvent(x, y, buttonMask);
 }
 
 - (void)keyDown:(NSEvent*)event {
-  if (!self.backend) return;
+  std::shared_ptr<nexus::InputSink> input = _input;
+  if (!input) return;
   NSString* chars = event.charactersIgnoringModifiers;
-  if (chars.length > 0) {
-    self.backend->SendKeyEvent(static_cast<uint32_t>([chars characterAtIndex:0]), true);
-  }
+  if (chars.length > 0) input->SendKeyEvent(static_cast<uint32_t>([chars characterAtIndex:0]), true);
 }
 - (void)keyUp:(NSEvent*)event {
-  if (!self.backend) return;
+  std::shared_ptr<nexus::InputSink> input = _input;
+  if (!input) return;
   NSString* chars = event.charactersIgnoringModifiers;
-  if (chars.length > 0) {
-    self.backend->SendKeyEvent(static_cast<uint32_t>([chars characterAtIndex:0]), false);
-  }
+  if (chars.length > 0) input->SendKeyEvent(static_cast<uint32_t>([chars characterAtIndex:0]), false);
 }
 
 @end
@@ -124,78 +125,142 @@ NSRect ConvertWebBoundsToCocoa(NSView* contentView, const nexus::DisplayBounds& 
   return NSMakeRect(bounds.x, cocoaY, bounds.width, bounds.height);
 }
 
+// Latest-frame mailbox between the worker and the main thread: the worker
+// overwrites the pending frame and schedules at most one main-queue block at
+// a time, so a busy main thread drops intermediate frames instead of queueing
+// a full-size copy of every one.
+struct FrameMailbox {
+  std::mutex mutex;
+  std::vector<uint8_t> pixels;
+  int width = 0;
+  int height = 0;
+  bool scheduled = false;
+};
+
 }  // namespace
 
 // ── nexus::DisplaySession ─────────────────────────────────────────────────
 
 namespace nexus {
 
-DisplaySession::DisplaySession(std::string sessionId, void* nativeWindowHandle)
-    : sessionId_(std::move(sessionId)), nativeWindowHandle_(nativeWindowHandle) {}
+DisplaySession::DisplaySession(std::string sessionId) : sessionId_(std::move(sessionId)) {}
 
 DisplaySession::~DisplaySession() { Disconnect(); }
 
+void DisplaySession::PlaceView(const DisplayBounds& bounds) {
+  NSView* contentView = view_.superview;
+  if (!contentView) return;
+  view_.frame = ConvertWebBoundsToCocoa(contentView, bounds);
+  // Re-assert topmost stacking — Electron can reinsert or re-layer its own
+  // WebContentsView (e.g. on window resize), which would otherwise push our
+  // view back behind the page. See Connect for why this is needed at all.
+  [contentView addSubview:view_ positioned:NSWindowAbove relativeTo:nil];
+}
+
 bool DisplaySession::Connect(const std::string& protocol, const std::string& host, int port,
-                             const std::string& username, const std::string& secret, const DisplayBounds& bounds,
-                             std::function<void(bool, const std::string&)> onStatus,
+                             const std::string& username, const std::string& secret, void* hostView,
+                             const DisplayBounds& bounds, std::function<void(bool, const std::string&)> onStatus,
                              std::function<void(const std::string&)> onCertificateVerify) {
   if (protocol != "rdp") {
     onStatus(false, "Unknown display protocol: " + protocol);
+    return false;
+  }
+  if (view_ || rdpBackend_) {
+    onStatus(false, "This Remote Desktop session is already running.");
     return false;
   }
 
   // Electron's BrowserWindow.getNativeWindowHandle() returns a Buffer whose
   // bytes are the native handle: on macOS this is an NSView* (the window's
   // content view), not an NSWindow* — see Electron's native_window_mac.mm.
-  NSView* contentView = (__bridge NSView*)nativeWindowHandle_;
+  // JS just read it from a live window, so it's valid for this call; it is
+  // not stored.
+  NSView* contentView = (__bridge NSView*)hostView;
   if (!contentView) {
     onStatus(false, "No native window handle");
     return false;
   }
 
-  NSRect frame = ConvertWebBoundsToCocoa(contentView, bounds);
-  view_ = [[NexusDisplayNSView alloc] initWithFrame:frame];
+  view_ = [[NexusDisplayNSView alloc] initWithFrame:ConvertWebBoundsToCocoa(contentView, bounds)];
   // Electron's own WebContentsView (Chromium's compositor surface) is
   // already a subview of contentView by the time we get here, and on macOS
   // it's backed by an IOSurface/CALayer that composites above plain sibling
   // NSViews regardless of AppKit's normal "later-added subviews draw on
   // top" ordering — a plain addSubview: here was landing our view visually
-  // *behind* the web page, so nothing ever appeared even though the RDP
-  // session connected fine underneath. Explicitly positioning above
-  // every existing sibling (and giving the layer a high zPosition) is what
-  // actually makes it paint on top.
+  // *behind* the web page. Explicitly positioning above every existing
+  // sibling (and giving the layer a high zPosition) makes it paint on top.
   [contentView addSubview:view_ positioned:NSWindowAbove relativeTo:nil];
   view_.layer.zPosition = 1000;
+  view_.hidden = !visible_;
 
-  NexusDisplayNSView* viewRef = view_;  // captured by the lambdas below; ARC keeps it alive via the strong capture
-  auto onFrame = [viewRef](const uint8_t* bgra, int w, int h) {
-    // Backend thread → hop to main thread before touching AppKit.
-    std::vector<uint8_t> copy(bgra, bgra + (static_cast<size_t>(w) * h * 4));
+  __weak NexusDisplayNSView* weakView = view_;
+  auto mailbox = std::make_shared<FrameMailbox>();
+  auto onFrame = [weakView, mailbox](const uint8_t* bgra, int w, int h) {
+    // Worker thread: stash the latest frame, schedule one main-queue present.
+    if (w <= 0 || h <= 0) return;
+    {
+      std::lock_guard<std::mutex> lock(mailbox->mutex);
+      mailbox->pixels.assign(bgra, bgra + (static_cast<size_t>(w) * h * 4));
+      mailbox->width = w;
+      mailbox->height = h;
+      if (mailbox->scheduled) return;
+      mailbox->scheduled = true;
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
-      [viewRef presentFrameBGRA:copy.data() width:w height:h];
-    });
-  };
-  auto onStatusHop = [onStatus](bool connected, const std::string& message) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-      onStatus(connected, message);
-    });
-  };
-  auto onCertificateVerifyHop = [onCertificateVerify](const std::string& fingerprint) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-      onCertificateVerify(fingerprint);
+      auto* frame = new std::vector<uint8_t>();
+      int fw, fh;
+      {
+        std::lock_guard<std::mutex> lock(mailbox->mutex);
+        frame->swap(mailbox->pixels);
+        fw = mailbox->width;
+        fh = mailbox->height;
+        mailbox->scheduled = false;
+      }
+      NexusDisplayNSView* view = weakView;  // nil once the session dropped the view
+      if (!view || frame->empty()) {
+        delete frame;
+        return;
+      }
+      NSData* data = [[NSData alloc] initWithBytesNoCopy:frame->data()
+                                                  length:frame->size()
+                                             deallocator:^(void*, NSUInteger) {
+                                               delete frame;
+                                             }];
+      [view presentFrame:data width:fw height:fh];
     });
   };
 
-  rdpBackend_ = std::make_unique<RdpBackend>();
-  view_.backend = rdpBackend_.get();
+  rdpBackend_ = std::make_shared<RdpBackend>();
+  [view_ setInputSink:rdpBackend_];
   RdpConnectOptions options;
   options.host = host;
   options.port = port;
   options.username = username;
   options.password = secret;
-  rdpBackend_->Start(options, onFrame, onStatusHop, onCertificateVerifyHop);
-
+  // Status/certificate callbacks are passed straight through: they're called
+  // on the worker, and addon.mm's ThreadSafeFunction wrappers are what make
+  // that safe.
+  rdpBackend_->Start(options, onFrame, std::move(onStatus), std::move(onCertificateVerify));
   return true;
+}
+
+bool DisplaySession::Attach(void* hostView, const DisplayBounds& bounds) {
+  NSView* contentView = (__bridge NSView*)hostView;
+  if (!view_ || !contentView) return false;
+  if (view_.superview != contentView) {
+    [view_ removeFromSuperview];
+    [contentView addSubview:view_ positioned:NSWindowAbove relativeTo:nil];
+  }
+  PlaceView(bounds);
+  if (rdpBackend_) rdpBackend_->RequestResize(static_cast<int>(bounds.width), static_cast<int>(bounds.height));
+  return true;
+}
+
+void DisplaySession::Detach() {
+  if (!view_) return;
+  NSWindow* window = view_.window;
+  if (window && window.firstResponder == view_) [window makeFirstResponder:nil];
+  [view_ removeFromSuperview];
 }
 
 void DisplaySession::ResolveCertificateTrust(bool trusted) {
@@ -204,37 +269,43 @@ void DisplaySession::ResolveCertificateTrust(bool trusted) {
 
 void DisplaySession::Resize(const DisplayBounds& bounds) {
   if (!view_) return;
-  void* nativeWindowHandle = nativeWindowHandle_;
-  NexusDisplayNSView* viewRef = view_;
-  // `bounds` is a reference bound to a temporary at the call site (see
-  // addon.mm's ResizeSession) that's destroyed the instant this function
-  // returns. dispatch_async defers the block well past that point, so it
-  // must capture an actual value copy here — capturing `bounds` itself would
-  // capture a dangling reference to already-freed stack memory by the time
-  // the block runs, silently reading garbage (usually all-zero) coordinates.
-  DisplayBounds boundsCopy = bounds;
-  dispatch_async(dispatch_get_main_queue(), ^{
-    NSView* contentView = (__bridge NSView*)nativeWindowHandle;
-    viewRef.frame = ConvertWebBoundsToCocoa(contentView, boundsCopy);
-    // Re-assert topmost stacking on every resize — Electron can reinsert or
-    // re-layer its own WebContentsView (e.g. on window resize), which would
-    // otherwise silently push our view back behind the page again.
-    [contentView addSubview:viewRef positioned:NSWindowAbove relativeTo:nil];
-  });
+  PlaceView(bounds);
   if (rdpBackend_) rdpBackend_->RequestResize(static_cast<int>(bounds.width), static_cast<int>(bounds.height));
 }
 
+void DisplaySession::SetVisible(bool visible) {
+  visible_ = visible;
+  if (!view_) return;
+  if (!visible) {
+    // Give keyboard focus back to the window so the DOM overlay that caused
+    // this (palette, dialog) can take it; main then focuses the web contents.
+    NSWindow* window = view_.window;
+    if (window && window.firstResponder == view_) [window makeFirstResponder:nil];
+  }
+  view_.hidden = !visible;
+  if (visible && view_.superview) {
+    [view_.superview addSubview:view_ positioned:NSWindowAbove relativeTo:nil];
+  }
+}
+
+void DisplaySession::SendCtrlAltDel() {
+  if (rdpBackend_) rdpBackend_->SendCtrlAltDel();
+}
+
 void DisplaySession::Disconnect() {
+  // Order matters: cut the view's input link first (synchronously, on the
+  // main thread where input events are delivered), then stop the backend
+  // without waiting for its worker, then drop the view.
+  if (view_) [view_ setInputSink:nullptr];
   if (rdpBackend_) {
     rdpBackend_->Stop();
-    rdpBackend_.reset();
+    rdpBackend_.reset();  // the worker holds its own reference until it exits
   }
   if (view_) {
-    NexusDisplayNSView* viewToRemove = view_;
-    view_ = nullptr;
-    dispatch_async(dispatch_get_main_queue(), ^{
-      [viewToRemove removeFromSuperview];
-    });
+    NSWindow* window = view_.window;
+    if (window && window.firstResponder == view_) [window makeFirstResponder:nil];
+    [view_ removeFromSuperview];
+    view_ = nil;
   }
 }
 

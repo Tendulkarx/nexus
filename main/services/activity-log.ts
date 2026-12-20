@@ -26,7 +26,8 @@ export function appendCapped(
 }
 
 export class ActivityLogService {
-  private store = new DataStore<ActivityLogEntry[]>("activity-log.json", []);
+  // Written on every connect/transfer: batch the writes and skip pretty-printing (flushed on quit, see data-store.ts).
+  private store = new DataStore<ActivityLogEntry[]>("activity-log.json", [], { batchMs: 250, pretty: false });
 
   async record(type: ActivityLogEventType, message: string, detail?: string): Promise<void> {
     const entries = await this.store.load();

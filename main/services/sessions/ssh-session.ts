@@ -2,15 +2,17 @@
  * SFTP/SSH session backed by ssh2-sftp-client. File operations use the SFTP
  * subsystem; interactive terminals reuse the same connection's SSH client.
  */
-import * as fsp from "fs/promises";
 import * as posix from "path/posix";
 
 import { Client } from "ssh2";
 import SftpClient from "ssh2-sftp-client";
 
-import { BaseSession, TransferCanceledError, type ProgressCallback } from "./base-session.js";
-import { connectViaJumpHost, verifyHostKey } from "./ssh-connect.js";
+import { BaseSession, type ProgressCallback } from "./base-session.js";
+import { sftpDownload, sftpUpload, type SftpChannel, type TransferChannels } from "./sftp-transfer.js";
+import { configureAuth, NO_SIGN_IN, type SignIn } from "./ssh-auth.js";
+import { connectViaJumpHost, pauseHandshakeTimeout, verifyHostKey } from "./ssh-connect.js";
 import { logger } from "../../logger.js";
+import { locateAgentSocket } from "../agent-socket.js";
 import { appSettingsStore } from "../app-settings-store.js";
 import { attachX11Forwarding, cookieFor, findLocalDisplay, parseDisplay, type X11Forwarding } from "../x11.js";
 
@@ -21,6 +23,7 @@ import type {
   ClientChannel,
   ConnectConfig,
   RejectConnection,
+  SFTPWrapper,
   TcpConnectionDetails,
 } from "ssh2";
 
@@ -79,6 +82,8 @@ export class SshSession extends BaseSession {
     profile: ConnectionProfile,
     secret: string | null,
     jumpSecret: string | null = null,
+    /** Asks the window that started the connect for MFA codes or a missing password. */
+    signIn: SignIn = NO_SIGN_IN,
   ): Promise<SshSession> {
     const sftp = new SftpClient(sessionId);
     const host = profile.host;
@@ -91,7 +96,7 @@ export class SshSession extends BaseSession {
       // Settings › Sessions; 0 turns keepalives off.
       keepaliveInterval: (await appSettingsStore.getPreferences()).sessions.keepaliveSeconds * 1000,
       hostVerifier: (key: Buffer, verify: (ok: boolean) => void) => {
-        verifyHostKey(host, port, key)
+        verifyHostKey(host, port, key, () => pauseHandshakeTimeout(sftp.client))
           .then(verify)
           .catch((err) => {
             logger.error("ssh", "Host key verification failed", err);
@@ -100,29 +105,34 @@ export class SshSession extends BaseSession {
       },
     };
 
-    if (profile.authType === "key") {
-      if (!profile.privateKeyPath) {
-        throw new Error("Key authentication selected but no private key file was provided");
-      }
-      config.privateKey = await fsp.readFile(profile.privateKeyPath);
-      if (secret) config.passphrase = secret;
-    } else {
-      if (!secret) throw new Error("No password provided for this connection");
-      config.password = secret;
-    }
+    const auth = await configureAuth(
+      sftp.client,
+      config,
+      {
+        role: "target",
+        authType: profile.authType,
+        username: profile.username,
+        host,
+        privateKeyPath: profile.privateKeyPath,
+        secret,
+      },
+      signIn,
+    );
 
     if (profile.agentForward) {
-      if (process.env.SSH_AUTH_SOCK) {
-        config.agent = process.env.SSH_AUTH_SOCK;
+      // Agent sign-in already set config.agent; otherwise find one just for forwarding.
+      const agent = config.agent ?? (await locateAgentSocket())?.path;
+      if (agent) {
+        config.agent = agent;
         config.agentForward = true;
       } else {
-        logger.warn("ssh", "Agent forwarding requested but SSH_AUTH_SOCK is not set — skipping", { host, port });
+        logger.warn("ssh", "Agent forwarding requested but no SSH agent is running — skipping", { host, port });
       }
     }
 
     let jumpClient: Client | null = null;
     if (profile.jumpHost) {
-      const jump = await connectViaJumpHost(profile.jumpHost, jumpSecret, host, port);
+      const jump = await connectViaJumpHost(profile.jumpHost, jumpSecret, host, port, signIn);
       jumpClient = jump.client;
       config.sock = jump.sock;
     }
@@ -138,7 +148,8 @@ export class SshSession extends BaseSession {
       await sftp.getConnection(config);
     } catch (err) {
       abandon();
-      throw err;
+      // "Sign-in cancelled" rather than ssh2-sftp-client's "getConnection: …" wrapping of it.
+      throw auth.failure ?? err;
     }
     let hasFiles = true;
     try {
@@ -152,7 +163,13 @@ export class SshSession extends BaseSession {
       hasFiles = false;
       logger.warn("ssh", "SFTP subsystem unavailable; opening terminal only", { host, reason });
     }
-    const homeDir = hasFiles ? await sftp.cwd() : "";
+    let homeDir = "";
+    try {
+      if (hasFiles) homeDir = await sftp.cwd();
+    } catch (err) {
+      abandon();
+      throw err;
+    }
 
     const info: SessionInfo = {
       sessionId,
@@ -166,7 +183,14 @@ export class SshSession extends BaseSession {
       kind: hasFiles ? "file" : "terminal",
     };
     const session = new SshSession(sftp, info, profile.onConnectCommand ?? null, jumpClient);
-    if (profile.x11Forward) await session.enableX11();
+    if (profile.x11Forward) {
+      // X11 is optional: if wiring it up fails, keep the session (as with no XQuartz) rather than leak or drop it.
+      try {
+        await session.enableX11();
+      } catch (err) {
+        logger.warn("ssh", "X11 forwarding couldn't be enabled; continuing without it", { host, err });
+      }
+    }
     sftp.client.on("close", () => session.handleUnderlyingClose("Connection closed"));
     sftp.client.on("error", (err: Error) => session.handleUnderlyingClose(err.message));
     return session;
@@ -202,20 +226,40 @@ export class SshSession extends BaseSession {
     }
   }
 
+  /** Channels for one transfer: a dedicated SFTP channel when the server allows another, else the shared one. */
+  private readonly transferChannels: TransferChannels = {
+    openDedicated: () =>
+      new Promise<SftpChannel | null>((resolve) => {
+        try {
+          this.sftp.client.sftp((err: Error | undefined, channel: SFTPWrapper) => {
+            if (err) {
+              logger.warn("ssh", "Server refused an extra SFTP channel; transferring on the shared one", {
+                host: this.info.host,
+                reason: err.message,
+              });
+              resolve(null);
+            } else {
+              resolve(channel);
+            }
+          });
+        } catch (err) {
+          logger.warn("ssh", "Couldn't open an SFTP channel for the transfer", { host: this.info.host, err });
+          resolve(null);
+        }
+      }),
+    shared: () => {
+      if (!this.sftp.sftp) throw new Error("This connection has no SFTP channel");
+      return this.sftp.sftp;
+    },
+  };
+
   async upload(
     localPath: string,
     remotePath: string,
     onProgress: ProgressCallback,
     signal: AbortSignal,
   ): Promise<void> {
-    await this.transfer(() =>
-      this.sftp.fastPut(localPath, remotePath, {
-        step: (transferred, _chunk, total) => {
-          if (signal.aborted) throw new TransferCanceledError();
-          onProgress(transferred, total);
-        },
-      }),
-    );
+    await sftpUpload(this.transferChannels, localPath, remotePath, onProgress, signal);
   }
 
   async download(
@@ -224,14 +268,7 @@ export class SshSession extends BaseSession {
     onProgress: ProgressCallback,
     signal: AbortSignal,
   ): Promise<void> {
-    await this.transfer(() =>
-      this.sftp.fastGet(remotePath, localPath, {
-        step: (transferred, _chunk, total) => {
-          if (signal.aborted) throw new TransferCanceledError();
-          onProgress(transferred, total);
-        },
-      }),
-    );
+    await sftpDownload(this.transferChannels, remotePath, localPath, onProgress, signal);
   }
 
   async readFile(remotePath: string, maxBytes: number): Promise<Buffer> {
@@ -250,21 +287,9 @@ export class SshSession extends BaseSession {
     return Buffer.concat(chunks).subarray(0, maxBytes);
   }
 
+  /** Quick-edit / external-editor saves: the same atomic, permission-preserving path as an upload. */
   async putFile(localPath: string, remotePath: string): Promise<void> {
-    await this.sftp.fastPut(localPath, remotePath);
-  }
-
-  /** Normalizes the "throw from step callback" abort into a TransferCanceledError. */
-  private async transfer(run: () => Promise<string>): Promise<void> {
-    try {
-      await run();
-    } catch (err) {
-      if (err instanceof TransferCanceledError) throw err;
-      if (err instanceof Error && err.message.includes("__transfer_canceled__")) {
-        throw new TransferCanceledError();
-      }
-      throw err;
-    }
+    await sftpUpload(this.transferChannels, localPath, remotePath, () => {}, new AbortController().signal);
   }
 
   /**

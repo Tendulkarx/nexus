@@ -12,7 +12,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { startHttpServer } from "./http-server.js";
 import { startSftpServer } from "./sftp-server.js";
-import { startTftpServer } from "./tftp-server.js";
+import { MAX_CONCURRENT_TRANSFERS, startTftpServer } from "./tftp-server.js";
 import { ackPacket, dataPacket, OP, parsePacket } from "./tftp-packets.js";
 
 import type { LocalServerConfig } from "@shared/ipc-contract";
@@ -38,6 +38,7 @@ beforeAll(async () => {
   await fs.mkdir(path.join(root, "fw"), { recursive: true });
   await fs.writeFile(path.join(root, "fw", "boot.bin"), Buffer.alloc(1300, 7));
   await fs.writeFile(path.join(root, "hello.txt"), "hello");
+  await fs.writeFile(path.join(root, "fw", "even.bin"), Buffer.alloc(1024, 3));
   await fs.writeFile(path.join(tmp, "secret.txt"), "secret");
 });
 
@@ -60,6 +61,23 @@ describe("HTTP server", () => {
       expect((await fetch(`${base}/hello.txt`, { method: "PUT", body: "x" })).status).toBe(405);
     } finally {
       await server.stop();
+    }
+  });
+
+  // Root ignores file permissions, so the unreadable file would be served.
+  it.skipIf(process.getuid?.() === 0)("answers an unreadable file with 403 and keeps serving", async () => {
+    const port = PORT_BASE + 5;
+    const locked = path.join(root, "locked.txt");
+    await fs.writeFile(locked, "nope");
+    await fs.chmod(locked, 0o000);
+    const server = await startHttpServer(ctx({ kind: "http", port }));
+    try {
+      const base = `http://127.0.0.1:${port}`;
+      expect((await fetch(`${base}/locked.txt`)).status).toBe(403);
+      expect(await (await fetch(`${base}/hello.txt`)).text()).toBe("hello");
+    } finally {
+      await server.stop();
+      await fs.rm(locked, { force: true });
     }
   });
 });
@@ -118,7 +136,31 @@ describe("TFTP server", () => {
       expect(Buffer.isBuffer(got) && got.equals(Buffer.alloc(1300, 7))).toBe(true);
       expect(await tftpGet(port, "../secret.txt")).toMatch(/No such file/);
       expect(await tftpGet(port, "nope.bin")).toMatch(/No such file/);
+      // An exact multiple of 512 bytes ends with an empty block.
+      const even = await tftpGet(port, "fw/even.bin");
+      expect(Buffer.isBuffer(even) && even.equals(Buffer.alloc(1024, 3))).toBe(true);
     } finally {
+      await server.stop();
+    }
+  });
+
+  it("caps concurrent transfers and tells the extra client the server is busy", async () => {
+    const port = PORT_BASE + 6;
+    const server = await startTftpServer(ctx({ kind: "tftp", port }));
+    const socket = dgram.createSocket("udp4");
+    await new Promise<void>((r) => socket.bind(0, "127.0.0.1", () => r()));
+    try {
+      const busy = new Promise<string>((resolve) => {
+        socket.on("message", (msg) => {
+          const p = parsePacket(msg);
+          if (p.op === OP.ERROR) resolve(p.message); // the stalled transfers never get an ACK, so only the refusal errors
+        });
+      });
+      const rrq = Buffer.concat([Buffer.from([0, OP.RRQ]), Buffer.from("fw/boot.bin\0octet\0")]);
+      for (let i = 0; i <= MAX_CONCURRENT_TRANSFERS; i++) socket.send(rrq, port, "127.0.0.1");
+      expect(await busy).toMatch(/busy/i);
+    } finally {
+      socket.close();
       await server.stop();
     }
   });

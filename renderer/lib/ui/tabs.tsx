@@ -1,6 +1,7 @@
 import * as React from "react";
 import { Tabs as Rx } from "radix-ui";
 import { cn } from "../cn";
+import { focusRing } from "./primitives";
 
 export const TabsRoot = Rx.Root;
 
@@ -28,7 +29,8 @@ export const TabsTrigger = React.forwardRef<HTMLButtonElement, React.ComponentPr
     <Rx.Trigger
       ref={ref}
       className={cn(
-        "flex items-center px-3 py-2 text-sm text-secondary border-b-2 border-transparent transition-colors",
+        "flex items-center px-3 py-2 text-sm text-secondary border-b-2 border-transparent transition-colors rounded-t-[5px]",
+        focusRing,
         "data-[state=active]:text-primary data-[state=active]:border-accent",
         "hover:text-primary",
         className,

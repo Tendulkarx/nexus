@@ -2,7 +2,8 @@
  * IPC handlers for interactive terminals — SSH shells and mosh sessions both
  * flow through here. open/resize/close are invoke calls; keystrokes arrive
  * fire-and-forget on terminal:input; output streams back via terminal:data
- * events (see TerminalService).
+ * events to the window that opened the terminal, which acks what it has
+ * parsed on terminal:ack (see TerminalService).
  */
 import { ipcMain } from "electron";
 
@@ -12,12 +13,13 @@ import { terminalService } from "../services/terminal-service.js";
 import { IPC } from "../../renderer/shared/ipc-contract.js";
 
 export function registerTerminalHandlers(): void {
-  ipcMain.handle(IPC.terminal.open, async (_e, payload: unknown) => {
+  ipcMain.handle(IPC.terminal.open, async (event, payload: unknown) => {
     const obj = asRecord(payload, "terminal:open");
     const terminalId = await terminalService.open(
       reqString(obj, "sessionId", "terminal:open"),
       reqNumber(obj, "cols", "terminal:open"),
       reqNumber(obj, "rows", "terminal:open"),
+      event.sender,
     );
     return { terminalId };
   });
@@ -48,6 +50,18 @@ export function registerTerminalHandlers(): void {
       terminalService.input(reqString(obj, "terminalId", "terminal:input"), data);
     } catch {
       // Ignore malformed input frames.
+    }
+  });
+
+  // Flow control: how much output xterm has parsed since the last ack.
+  ipcMain.on(IPC.terminal.ack, (_e, payload: unknown) => {
+    try {
+      const obj = asRecord(payload, "terminal:ack");
+      const bytes = obj.bytes;
+      if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return;
+      terminalService.ack(reqString(obj, "terminalId", "terminal:ack"), bytes);
+    } catch {
+      // Ignore malformed ack frames.
     }
   });
 }

@@ -16,27 +16,9 @@ import {
   rectangularSelection,
 } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
-import {
-  bracketMatching,
-  indentOnInput,
-  HighlightStyle,
-  syntaxHighlighting,
-  StreamLanguage,
-} from "@codemirror/language";
+import { bracketMatching, indentOnInput, HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags as t } from "@lezer/highlight";
-import { javascript } from "@codemirror/lang-javascript";
-import { python } from "@codemirror/lang-python";
-import { json } from "@codemirror/lang-json";
-import { yaml } from "@codemirror/lang-yaml";
-import { markdown } from "@codemirror/lang-markdown";
-import { sql } from "@codemirror/lang-sql";
-import { xml } from "@codemirror/lang-xml";
-import { html } from "@codemirror/lang-html";
-import { shell } from "@codemirror/legacy-modes/mode/shell";
-import { dockerFile } from "@codemirror/legacy-modes/mode/dockerfile";
-import { nginx } from "@codemirror/legacy-modes/mode/nginx";
-import { toml } from "@codemirror/legacy-modes/mode/toml";
-import { properties } from "@codemirror/legacy-modes/mode/properties";
+import { lazyLanguage } from "./codemirror-languages";
 
 interface QuickEditDialogProps {
   sessionId: string;
@@ -46,72 +28,12 @@ interface QuickEditDialogProps {
 }
 
 /**
- * Picks a CodeMirror language extension from the file name alone (quick edit
- * never has a chance to sniff shebangs/MIME types server-side). Covers the
- * common sysadmin/dev file types rather than every possible language; falls
- * back to plain text (no extension) for anything unrecognized.
+ * The CodeMirror language for a file name (see language-key.ts), or null for
+ * plain text. The language package itself loads on demand
+ * (codemirror-languages.ts); the extension returned here is usable at once.
  */
 export function languageExtension(filename: string): Extension | null {
-  const name = filename.toLowerCase();
-  const ext = name.includes(".") ? name.slice(name.lastIndexOf(".") + 1) : "";
-
-  if (name === "dockerfile" || name.startsWith("dockerfile.")) return StreamLanguage.define(dockerFile);
-  if (name.includes("nginx") && ext === "conf") return StreamLanguage.define(nginx);
-
-  switch (ext) {
-    case "sh":
-    case "bash":
-    case "zsh":
-    case "bashrc":
-    case "zshrc":
-    case "profile":
-      return StreamLanguage.define(shell);
-    case "py":
-    case "pyw":
-      return python();
-    case "json":
-    case "jsonc":
-      return json();
-    case "yml":
-    case "yaml":
-      return yaml();
-    case "js":
-    case "mjs":
-    case "cjs":
-      return javascript();
-    case "jsx":
-      return javascript({ jsx: true });
-    case "ts":
-    case "mts":
-    case "cts":
-      return javascript({ typescript: true });
-    case "tsx":
-      return javascript({ typescript: true, jsx: true });
-    case "md":
-    case "markdown":
-      return markdown();
-    case "sql":
-      return sql();
-    case "xml":
-    case "xsl":
-    case "xsd":
-    case "svg":
-    case "plist":
-      return xml();
-    case "html":
-    case "htm":
-      return html();
-    case "toml":
-      return StreamLanguage.define(toml);
-    case "ini":
-    case "cfg":
-    case "properties":
-    case "env":
-    case "conf":
-      return StreamLanguage.define(properties);
-    default:
-      return null;
-  }
+  return lazyLanguage(filename);
 }
 
 export const nexusHighlightStyle = HighlightStyle.define([
@@ -178,7 +100,8 @@ export function QuickEditDialog({ sessionId, entry, onClose, onEditExternal }: Q
   });
 
   const [content, setContent] = React.useState<string | null>(null);
-  const contentRef = React.useRef("");
+  // Set once by the first edit; the text itself is read from the editor only on save.
+  const [dirty, setDirty] = React.useState(false);
   const editorContainerRef = React.useRef<HTMLDivElement>(null);
   const viewRef = React.useRef<EditorView | null>(null);
 
@@ -191,7 +114,7 @@ export function QuickEditDialog({ sessionId, entry, onClose, onEditExternal }: Q
   React.useEffect(() => {
     if (content === null || !editorContainerRef.current || viewRef.current) return;
 
-    contentRef.current = content;
+    let changed = false;
     const view = new EditorView({
       parent: editorContainerRef.current,
       state: EditorState.create({
@@ -212,7 +135,10 @@ export function QuickEditDialog({ sessionId, entry, onClose, onEditExternal }: Q
           syntaxHighlighting(nexusHighlightStyle),
           editorTheme,
           EditorView.updateListener.of((update) => {
-            if (update.docChanged) contentRef.current = update.state.doc.toString();
+            if (update.docChanged && !changed) {
+              changed = true;
+              setDirty(true);
+            }
           }),
         ],
       }),
@@ -226,7 +152,11 @@ export function QuickEditDialog({ sessionId, entry, onClose, onEditExternal }: Q
   }, [content, entry.name]);
 
   const saveMutation = useMutation({
-    mutationFn: () => ipc.edit.quickSave({ sessionId, path: entry.path, content: contentRef.current }),
+    mutationFn: () => {
+      const view = viewRef.current;
+      if (!view) return Promise.reject(new Error("The editor isn't ready yet"));
+      return ipc.edit.quickSave({ sessionId, path: entry.path, content: view.state.doc.toString() });
+    },
     onSuccess: () => {
       toast.success(`Saved "${entry.name}"`);
       void qc.invalidateQueries({ queryKey: ["preview", "remote", sessionId, entry.path] });
@@ -241,10 +171,10 @@ export function QuickEditDialog({ sessionId, entry, onClose, onEditExternal }: Q
       onOpenChange={(open) => {
         if (!open) onClose();
       }}
-      title={entry.name}
+      title={dirty ? `${entry.name} (edited)` : entry.name}
       size="large"
       confirmLabel={canEdit ? (saveMutation.isPending ? "Saving…" : "Save") : undefined}
-      confirmDisabled={!canEdit || content === null || saveMutation.isPending}
+      confirmDisabled={!canEdit || content === null || !dirty || saveMutation.isPending}
       onConfirm={() => saveMutation.mutate()}
     >
       <div className="h-[55vh] min-h-0 flex flex-col">

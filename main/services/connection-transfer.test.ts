@@ -155,4 +155,21 @@ describe("connection export/import", () => {
     await fs.writeFile(tmpFile, JSON.stringify({ not: "an export file" }), "utf-8");
     await expect(importConnections({ filePath: tmpFile })).rejects.toThrow(/not a valid/i);
   });
+
+  it("validates every imported profile like connections:create, creating nothing if one is invalid", async () => {
+    profiles.push(profile({ id: "p1" }), profile({ id: "p2", name: "Bad" }));
+    await exportConnections({ filePath: tmpFile, includeSecrets: false });
+    const parsed = JSON.parse(await fs.readFile(tmpFile, "utf-8"));
+    parsed.profiles[1].protocol = "gopher";
+    await fs.writeFile(tmpFile, JSON.stringify(parsed), "utf-8");
+
+    await expect(importConnections({ filePath: tmpFile })).rejects.toThrow(/invalid profile \("Bad"\).*protocol/i);
+    expect(created).toHaveLength(0);
+
+    parsed.profiles[1].protocol = "ssh";
+    parsed.profiles[1].host = "-oProxyCommand=evil";
+    await fs.writeFile(tmpFile, JSON.stringify(parsed), "utf-8");
+    await expect(importConnections({ filePath: tmpFile })).rejects.toThrow(/invalid host/i);
+    expect(created).toHaveLength(0);
+  });
 });

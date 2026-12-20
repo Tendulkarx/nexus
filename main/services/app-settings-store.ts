@@ -4,6 +4,7 @@
  * suggestion API key is encrypted with the same CredentialVault used for
  * connection secrets and never sent to the renderer in plaintext.
  */
+import { aiEndpointOrigin, aiEndpointProblem } from "./ai-endpoint.js";
 import { DataStore } from "./data-store.js";
 import { credentialVault } from "./credential-vault.js";
 
@@ -53,10 +54,18 @@ export class AppSettingsStore {
   }
 
   async setAiSuggestConfig(input: AiSuggestConfigInput): Promise<AiSuggestConfig> {
+    const problem = aiEndpointProblem(input.endpoint);
+    if (problem) throw new Error(problem);
     const data = await this.store.load();
+    // A key saved for one server must never be sent to another: moving the
+    // endpoint to a different origin drops the stored key unless a new one
+    // comes with it.
+    const sameOrigin = aiEndpointOrigin(input.endpoint) === aiEndpointOrigin(data.aiSuggest.endpoint);
     const apiKeySecret =
       input.apiKey === undefined
-        ? data.aiSuggest.apiKeySecret // leave unchanged
+        ? sameOrigin
+          ? data.aiSuggest.apiKeySecret // leave unchanged
+          : null
         : input.apiKey === null || input.apiKey === ""
           ? null // explicit clear
           : await credentialVault.encrypt(input.apiKey);

@@ -120,6 +120,15 @@ export class SerialChannel extends EventEmitter implements TerminalChannel {
     void this.writes.finally(() => closeAsync(this.writeFd).catch(() => {}));
     this.emit("close");
   }
+
+  /** Flow control: stop reading the port (the device's own buffer, or RTS/CTS if wired, takes the rest). */
+  pause(): void {
+    if (!this.closed) this.reader.pause();
+  }
+
+  resume(): void {
+    if (!this.closed) this.reader.resume();
+  }
 }
 
 export class SerialSession implements TerminalCapableSession {
