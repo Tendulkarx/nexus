@@ -56,8 +56,9 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: |
-          npx electron-builder --mac dmg --arm64 --publish never
+          npx electron-builder --mac dmg --arm64 --publish never -c.mac.identity=-
           ls dist/*.dmg
+          codesign --verify --deep --strict --verbose=2 dist/mac-arm64/Nexus.app
 
   secrets-scan:
     runs-on: ubuntu-latest
