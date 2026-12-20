@@ -17,7 +17,7 @@ on:
         description: "Build and upload the app for an existing release tag (e.g. v1.1.0), publishing it if it's still a draft"
         required: true
       ref:
-        description: "Commit or branch to build from instead of the tag. Only for a build-only fix (the tag's own build is broken); leave empty otherwise"
+        description: "Full commit SHA or branch to build from instead of the tag (short SHAs fail). Only for a build-only fix (the tag's own build is broken); leave empty otherwise"
         required: false
 
 permissions:

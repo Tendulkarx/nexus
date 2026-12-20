@@ -48,7 +48,7 @@ Release › Run workflow, with the tag (e.g. `v1.1.0`). A draft release is publi
 its DMG is attached; an already-published one keeps its place.
 
 If the tag's own code can't build (a broken dependency, say), merge a build-only fix
-and run the workflow with the tag and `ref` set to the fixed commit. The DMG keeps the
+and run the workflow with the tag and `ref` set to the fixed commit's full SHA (checkout rejects short ones). The DMG keeps the
 tag's version number, so only do this when the fix changes nothing in the app itself.
 
 ## Code signing and notarisation
