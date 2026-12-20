@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.2.0](https://github.com/Tendulkarx/nexus/compare/v1.1.1...v1.2.0) (2026-12-20)
+
+
+### New features
+
+* harden, polish and speed up Nexus on Electron 45
+* harden, polish and speed up Nexus on Electron 45
+
 ## [1.1.1](https://github.com/Tendulkarx/nexus/compare/v1.1.0...v1.1.1) (2026-10-24)
 
 
