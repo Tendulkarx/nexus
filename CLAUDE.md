@@ -235,10 +235,14 @@ so a new protocol fails type-checking until it's accepted there.
 - Macros (`shared/macros.ts`): a terminal's ● button records its input into a `MacroRecorder` (keystrokes under
   150 ms apart merge into one step; longer pauses are kept, capped at 5 s) and saves it as a `CommandSnippet` with
   `macro` steps. The snippet list replays it with `playMacro()` through the multi-exec targets, like typing.
-- CI/CD (`.github/workflows/`, `docs/releasing.md`): `ci.yml` runs type-check, lint, test and build on Linux;
+- CI/CD (`.github/workflows/`, `docs/releasing.md`): `ci.yml` runs type-check, lint, test and build on Linux, and
+  `package-mac` packages an unsigned DMG on macOS (electron-builder recompiles native modules such as
+  cpu-features for Electron, which broke the 1.2.0 release while `nan` was too old);
   `pr-title.yml` requires Conventional Commit PR titles (squash merges make them the commit messages);
-  `release.yml` runs release-please (version, CHANGELOG.md, release PR) and, when a release PR merges, packages
-  arm64 on macOS (RDP add-on included) and uploads the DMG to the release (plus the updater's zip, blockmaps and latest-mac.yml once signing secrets exist). Don't
+  `release.yml` runs release-please (version, CHANGELOG.md, release PR) and, when a release PR merges, creates the
+  release as a draft (`draft` + `force-tag-creation` in `release-please-config.json`), packages arm64 on macOS (RDP
+  add-on included), uploads the DMG (plus the updater's zip, blockmaps and latest-mac.yml once signing secrets exist)
+  and only then publishes it. Keep it that way: no release goes public without its DMG. Don't
   edit `version` in package.json or CHANGELOG.md by hand; release-please owns them. The macOS job pins Python 3.11 (`actions/setup-python`): electron-builder rebuilds node-pty and cpu-features with node-gyp 9, which imports `distutils`, gone from Python 3.12 and from macos-latest's default Python. electron-builder 26 should make the pin unnecessary. Signing switches on from
   repo secrets (see docs/releasing.md). Tests must pass on Linux too: keep macOS-only paths out of them.
 - Packaging: `npx electron-vite build && CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --mac dir` makes

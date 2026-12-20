@@ -22,23 +22,34 @@ crontabs over SSH`, not `feat: cron-tool.tsx`.
 ```text
 PR merged into main
   CI (Linux): type-check, lint, test, build, secrets scan
+  CI (macOS): packages an unsigned DMG, so native modules that stop building for
+    Electron fail the PR instead of the release
   Release workflow
     release-please opens or updates "chore(main): release x.y.z"
       bumps package.json + package-lock.json, updates CHANGELOG.md
 
 "chore(main): release x.y.z" merged
-  release-please tags vX.Y.Z and publishes the GitHub release (notes = changelog entry)
+  release-please tags vX.Y.Z and creates the GitHub release as a draft (notes = changelog entry)
   build-mac (macos-latest, Apple silicon)
     builds the RDP add-on (vendored FreeRDP, cached), the app, then electron-builder
     attaches Nexus-x.y.z-arm64.dmg
     once signed, also the updater's files: -mac.zip, blockmaps, latest-mac.yml
+    checks the DMG is on the release, then publishes it and marks it Latest
 ```
+
+Every published release has its DMG. If the build fails, the release stays a draft
+(only you can see it) until a rebuild succeeds.
 
 To ship: merge the release PR when you're happy with what's in it. Nothing is
 released until then; feature PRs just accumulate in it.
 
 To rebuild the downloads for an existing release (say a build step failed): Actions ›
-Release › Run workflow, with the tag (e.g. `v1.1.0`).
+Release › Run workflow, with the tag (e.g. `v1.1.0`). A draft release is published once
+its DMG is attached; an already-published one keeps its place.
+
+If the tag's own code can't build (a broken dependency, say), merge a build-only fix
+and run the workflow with the tag and `ref` set to the fixed commit. The DMG keeps the
+tag's version number, so only do this when the fix changes nothing in the app itself.
 
 ## Code signing and notarisation
 

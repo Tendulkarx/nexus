@@ -33,6 +33,32 @@ jobs:
       - name: Build
         run: npm run build
 
+  # Packages the app on macOS the way the release does (minus the RDP add-on and
+  # signing), so a dependency that no longer builds for Electron breaks the PR rather
+  # than the release. electron-builder recompiles native modules here, which the Linux
+  # job never does.
+  package-mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      # Same pin as release.yml: node-gyp 9 inside @electron/rebuild imports distutils.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - run: npm ci
+      - name: Build
+        run: npm run build
+      - name: Package a DMG
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          npx electron-builder --mac dmg --arm64 --publish never
+          ls dist/*.dmg
+
   secrets-scan:
     runs-on: ubuntu-latest
     steps:
