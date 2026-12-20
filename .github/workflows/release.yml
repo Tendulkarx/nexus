@@ -3,8 +3,10 @@ name: Release
 # On every push to main, release-please keeps a "chore(main): release x.y.z" PR up
 # to date: the next version (from the conventional commit messages since the last
 # release), package.json bumped, and CHANGELOG.md with the release notes. Merging
-# that PR tags vX.Y.Z and publishes the GitHub release; the build job then packages
-# the app on macOS and attaches the DMG (plus the in-app updater's files once signed).
+# that PR tags vX.Y.Z and creates the GitHub release as a draft; the build job then
+# packages the app on macOS, attaches the DMG (plus the in-app updater's files once
+# signed) and only then publishes the release. A release is never public without its
+# DMG: if the build fails, the release stays a draft until a manual run succeeds.
 # See docs/releasing.md.
 on:
   push:
@@ -12,8 +14,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Rebuild and re-upload the app for an existing release tag (e.g. v1.1.0)"
+        description: "Build and upload the app for an existing release tag (e.g. v1.1.0), publishing it if it's still a draft"
         required: true
+      ref:
+        description: "Full commit SHA or branch to build from instead of the tag (short SHAs fail). Only for a build-only fix (the tag's own build is broken); leave empty otherwise"
+        required: false
 
 permissions:
   contents: write
@@ -43,7 +48,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ inputs.ref || env.TAG }}
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -102,8 +107,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SIGNED: ${{ secrets.MAC_CERTIFICATE_P12_BASE64 != '' }}
         run: |
+          shopt -s nullglob
+          dmgs=(dist/*.dmg)
+          if [ ${#dmgs[@]} -eq 0 ]; then
+            echo "::error::electron-builder produced no DMG; leaving $TAG unpublished."
+            exit 1
+          fi
           if [ "$SIGNED" = "true" ]; then
-            gh release upload "$TAG" --clobber dist/*.dmg dist/*.zip dist/*.blockmap dist/latest-mac.yml
+            gh release upload "$TAG" --clobber "${dmgs[@]}" dist/*.zip dist/*.blockmap dist/latest-mac.yml
           else
-            gh release upload "$TAG" --clobber dist/*.dmg
+            gh release upload "$TAG" --clobber "${dmgs[@]}"
+          fi
+
+      # Publish only once the DMG is really on the release. A manual rebuild of an
+      # already-published release leaves it as it is (and doesn't move "Latest").
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$TAG" --json assets --jq '.assets[].name' | grep -q '\.dmg$'; then
+            echo "::error::$TAG has no DMG attached; leaving it unpublished."
+            exit 1
+          fi
+          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = "true" ]; then
+            gh release edit "$TAG" --draft=false --latest
           fi
