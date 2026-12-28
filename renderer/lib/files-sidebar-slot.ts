@@ -3,25 +3,11 @@
  * session's WorkspaceView portals its compact remote browser into it (see
  * workspace/files/remote-files-panel.tsx), so the browser keeps the
  * workspace's own transfer queue and state while appearing in the shell's
- * sidebar. Module-level store (same pattern as open-sessions-store.ts).
+ * sidebar.
  */
-import * as React from "react";
+import { createElementSlot } from "./element-slot";
 
-let slot: HTMLElement | null = null;
-const listeners = new Set<() => void>();
+const slot = createElementSlot();
 
-function subscribe(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
-
-/** Ref callback for the shell's slot element; null when it unmounts. */
-export function setFilesSidebarSlot(element: HTMLElement | null): void {
-  if (slot === element) return;
-  slot = element;
-  for (const l of listeners) l();
-}
-
-export function useFilesSidebarSlot(): HTMLElement | null {
-  return React.useSyncExternalStore(subscribe, () => slot);
-}
+export const setFilesSidebarSlot = slot.set;
+export const useFilesSidebarSlot = slot.useElement;

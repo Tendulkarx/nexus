@@ -123,6 +123,12 @@ export function formFeatures(protocol: Protocol) {
   };
 }
 
+export function passwordHint(protocol: Protocol): string {
+  if (protocol === "telnet") return "Optional. If blank, enter it in the terminal if requested.";
+  if (protocol === "vnc") return "Optional. You will be asked if the server requires a password.";
+  return "Optional. Leave blank to be asked each time.";
+}
+
 // ── Validation ──────────────────────────────────────────────────────────────
 
 export interface ConnectionFormErrors {

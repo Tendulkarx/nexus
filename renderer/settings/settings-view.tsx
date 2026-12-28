@@ -93,9 +93,8 @@ export function SettingsView() {
       sidebar={
         // Own header rather than Sidebar's: its drag strip sits above the actions row, which put the
         // traffic lights on top of the title. This row is the title bar, level with the lights.
-        // data-vibrant-sidebar: this list is translucent over the window's vibrancy (styles.css).
-        <div className="h-full flex flex-col bg-chrome" data-vibrant-sidebar="">
-          <div className="drag-region flex h-10 items-center pl-20 pr-3 border-b border-separator shrink-0">
+        <div className="h-full flex flex-col">
+          <div className="drag-region flex h-10 items-center pl-20 pr-3 shrink-0">
             <span className="text-sm font-semibold text-primary truncate">Settings</span>
           </div>
           <div className="flex-1 min-h-0 overflow-y-auto py-1">

@@ -22,9 +22,13 @@ export function PanelGroup({ storageKey, className, children, direction = "horiz
           : [
               <PanelResizeHandle
                 key={`handle-${i}`}
+                // The library takes the pointer up to 5px around this element, so it's inset by that much at both
+                // ends (the line itself isn't): otherwise it steals the middle of the resize handles next to the group.
                 className={cn(
-                  "shrink-0 bg-separator hover:bg-accent/50 transition-colors",
-                  direction === "vertical" ? "h-px w-full cursor-row-resize" : "w-px h-full cursor-col-resize",
+                  "relative shrink-0 before:absolute before:bg-separator before:transition-colors hover:before:bg-accent/50",
+                  direction === "vertical"
+                    ? "mx-[5px] h-px cursor-row-resize before:inset-y-0 before:-inset-x-[5px]"
+                    : "my-[5px] w-px cursor-col-resize before:inset-x-0 before:-inset-y-[5px]",
                 )}
               />,
               child,

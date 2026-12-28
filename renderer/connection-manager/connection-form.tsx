@@ -17,6 +17,7 @@ import {
   formFeatures,
   hasErrors,
   initialFormState,
+  passwordHint,
   toConnectionInput,
   validateConnectionForm,
   visibleErrors,
@@ -113,7 +114,7 @@ export function ConnectionForm({ editProfile, duplicateFrom, folders, onSave, on
             allowKeyAndAgent={sshBased}
             hasSavedSecret={Boolean(editProfile?.hasSecret)}
             usernamePlaceholder={usernamePlaceholder(state.protocol)}
-            passwordHint="Optional. Leave blank to be asked each time."
+            passwordHint={passwordHint(state.protocol)}
             errors={{ username: shown.username, privateKeyPath: shown.privateKeyPath }}
           />
         )}

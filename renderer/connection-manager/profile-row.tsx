@@ -1,7 +1,7 @@
 import { Text, Badge, Button, ProtocolBadge } from "@renderer/lib/ui";
 import { Loader2Icon, PlugIcon, MoreHorizontalIcon } from "lucide-react";
 import type { ConnectionProfileDTO } from "@shared/ipc-contract";
-import { HealthDot, formatLastConnected } from "./connection-health";
+import { ReachabilityStatus, formatLastConnected } from "./connection-health";
 
 interface ProfileRowProps {
   profile: ConnectionProfileDTO;
@@ -60,12 +60,14 @@ export function ProfileRow({ profile, connecting, onConnect, onEdit, onDuplicate
           ))}
         </div>
       </div>
-      <div className="flex items-center gap-1.5 w-16 shrink-0">
-        <HealthDot host={profile.host} port={profile.port} />
-        <Text variant="small" color="tertiary" truncate>
-          {formatLastConnected(profile.lastConnectedAt)}
+      {profile.protocol !== "serial" && (
+        <Text variant="small" color="tertiary" className="w-32 shrink-0">
+          <ReachabilityStatus host={profile.host} port={profile.port} />
         </Text>
-      </div>
+      )}
+      <Text variant="small" color="tertiary" truncate className="w-28 shrink-0">
+        Last: {formatLastConnected(profile.lastConnectedAt)}
+      </Text>
       <Button
         variant="transparent"
         size="small"

@@ -35,7 +35,7 @@ export function ToolLayout({ title, description, form, progress, status, childre
                 aria-valuenow={Math.round(progress * 100)}
                 className="h-1.5 w-48 rounded-full bg-control overflow-hidden"
               >
-                <div className="h-full bg-accent transition-[width]" style={{ width: `${progress * 100}%` }} />
+                <div className="h-full bg-accent-fill transition-[width]" style={{ width: `${progress * 100}%` }} />
               </div>
             )}
             {status}

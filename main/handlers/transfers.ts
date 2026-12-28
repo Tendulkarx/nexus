@@ -3,9 +3,12 @@
  * the transfer may wait in its session's queue, and active/progress/done/error
  * stream back as events (see TransferManager).
  */
-import { ipcMain } from "electron";
+import * as fsp from "fs/promises";
+import * as path from "path";
 
-import { asRecord, reqString } from "./validate.js";
+import { ipcMain, shell } from "electron";
+
+import { asRecord, reqBool, reqNumber, reqString } from "./validate.js";
 import { folderTransferService } from "../services/folder-transfer.js";
 import { sessionManager } from "../services/session-manager.js";
 import { checkTransferConflicts } from "../services/transfer-conflicts.js";
@@ -15,7 +18,9 @@ import { IPC } from "../../renderer/shared/ipc-contract.js";
 import type {
   TransferCheckConflictsRequest,
   TransferConflictCheckItem,
+  TransferFileStamp,
   TransferFolderRequest,
+  TransferRetryRequest,
 } from "@shared/ipc-contract";
 
 /** Upper bound on items per conflict check, so one IPC call can't fan out unboundedly. */
@@ -43,7 +48,41 @@ export function parseFolderRequest(payload: unknown, context: string): TransferF
     sessionId: reqString(obj, "sessionId", context),
     localPath: reqString(obj, "localPath", context),
     remotePath: reqString(obj, "remotePath", context),
+    replaceExisting: reqBool(obj, "replaceExisting", context),
   };
+}
+
+/** undefined (not checked) and null (nothing there) mean different things, so anything malformed is refused. */
+export function parseExpectedDestination(value: unknown, context: string): TransferFileStamp | null | undefined {
+  if (value === undefined || value === null) return value;
+  const obj = asRecord(value, context);
+  return {
+    size: reqNumber(obj, "size", context),
+    mtime: reqNumber(obj, "mtime", context),
+    isDir: reqBool(obj, "isDir", context),
+  };
+}
+
+/** Upper bound on transfers per retry or dismiss: a whole folder's worth. */
+const MAX_TRANSFER_IDS = 50_000;
+
+function parseTransferIds(obj: Record<string, unknown>, context: string): string[] {
+  const ids = obj.transferIds;
+  if (!Array.isArray(ids) || !ids.every((id): id is string => typeof id === "string")) {
+    throw new Error(`${context}: missing required array "transferIds"`);
+  }
+  if (ids.length > MAX_TRANSFER_IDS) throw new Error(`${context}: too many transfers`);
+  return ids;
+}
+
+export function parseRetryRequest(payload: unknown): TransferRetryRequest {
+  const context = "transfer:retry";
+  const obj = asRecord(payload, context);
+  const { resolution } = obj;
+  if (resolution !== undefined && resolution !== "replace" && resolution !== "keepBoth") {
+    throw new Error(`${context}: invalid resolution`);
+  }
+  return { transferIds: parseTransferIds(obj, context), sessionId: reqString(obj, "sessionId", context), resolution };
 }
 
 export function registerTransferHandlers(): void {
@@ -54,6 +93,7 @@ export function registerTransferHandlers(): void {
       reqString(obj, "sessionId", "transfer:upload"),
       reqString(obj, "localPath", "transfer:upload"),
       reqString(obj, "remotePath", "transfer:upload"),
+      { expectedDestination: parseExpectedDestination(obj.expectedDestination, "transfer:upload") },
     );
     return { transferId };
   });
@@ -65,6 +105,7 @@ export function registerTransferHandlers(): void {
       reqString(obj, "sessionId", "transfer:download"),
       reqString(obj, "localPath", "transfer:download"),
       reqString(obj, "remotePath", "transfer:download"),
+      { expectedDestination: parseExpectedDestination(obj.expectedDestination, "transfer:download") },
     );
     return { transferId };
   });
@@ -72,6 +113,30 @@ export function registerTransferHandlers(): void {
   ipcMain.handle(IPC.transfer.cancel, async (_e, payload: unknown) => {
     const obj = asRecord(payload, "transfer:cancel");
     transferManager.cancel(reqString(obj, "transferId", "transfer:cancel"));
+    return { ok: true as const };
+  });
+
+  ipcMain.handle(IPC.transfer.list, async () => transferManager.list());
+
+  ipcMain.handle(IPC.transfer.retry, async (_e, payload: unknown) => {
+    const { transferIds, sessionId, resolution } = parseRetryRequest(payload);
+    return transferManager.retry(transferIds, sessionId, resolution);
+  });
+
+  ipcMain.handle(IPC.transfer.dismiss, async (_e, payload: unknown) => {
+    await transferManager.dismiss(parseTransferIds(asRecord(payload, "transfer:dismiss"), "transfer:dismiss"));
+    return { ok: true as const };
+  });
+
+  ipcMain.handle(IPC.transfer.reveal, async (_e, payload: unknown) => {
+    const localPath = reqString(asRecord(payload, "transfer:reveal"), "localPath", "transfer:reveal");
+    if (!path.isAbsolute(localPath)) throw new Error("transfer:reveal: expected an absolute path");
+    const target = await fsp.lstat(localPath).then(
+      () => localPath,
+      () => path.dirname(localPath),
+    );
+    await fsp.lstat(target);
+    shell.showItemInFolder(target);
     return { ok: true as const };
   });
 

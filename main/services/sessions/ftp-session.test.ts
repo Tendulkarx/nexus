@@ -15,7 +15,12 @@ class FakeFtpClient {
   static instances: FakeFtpClient[] = [];
   static taskDelayMs = 5;
   /** A download of this path waits until its client is closed (i.e. it's cancelled). */
+  static hasMdtm = true;
   static hangOn: string | null = null;
+  /** Whether listings include "." and ".." (and so dotfiles), as most answers to LIST -a do. */
+  static listsDots = true;
+  static unreadableDir: string | null = null;
+  static rnfrRefusal = "550 RNFR command failed.";
   closed = false;
   busy = false;
   maxBusy = 0;
@@ -40,19 +45,41 @@ class FakeFtpClient {
 
   access = vi.fn(() => this.task(() => ({ code: 230 })));
   pwd = vi.fn(() => this.task(() => "/home"));
+  parseList = (raw: string) =>
+    raw
+      .split("\n")
+      .map((line) => line.split(" "))
+      .filter(([, name]) => name && name !== "." && name !== "..")
+      .map(([size, name]) => ({
+        name: name!,
+        type: 1,
+        size: Number(size),
+        permissions: { user: 7, group: 5, world: 5 },
+      }));
   list = vi.fn((dir: string) =>
-    this.task(() =>
-      [...remote.keys()]
+    this.task(() => {
+      const { listsDots, unreadableDir } = FakeFtpClient;
+      if (dir === unreadableDir) return this.parseList(""); // like vsftpd: no error, nothing listed
+      const files = [...remote.keys()]
         .filter((p) => path.posix.dirname(p) === dir)
-        .map((p) => ({
-          name: path.posix.basename(p),
-          type: 1,
-          size: remote.get(p)!.length,
-          permissions: { user: 7, group: 5, world: 5 },
-        })),
-    ),
+        .map((p) => `${remote.get(p)!.length} ${path.posix.basename(p)}`)
+        .filter((line) => listsDots || !line.includes(" ."));
+      return this.parseList([...(listsDots ? ["0 .", "0 .."] : []), ...files].join("\n"));
+    }),
   );
-  size = vi.fn((p: string) => this.task(() => remote.get(p)?.length ?? 0));
+  lastMod = vi.fn((p: string) =>
+    this.task(() => {
+      if (!FakeFtpClient.hasMdtm) throw Object.assign(new Error("502 not implemented"), { code: 502 });
+      return new Date(remote.has(p) ? 1_700_000_001_000 : NaN);
+    }),
+  );
+  size = vi.fn((p: string) =>
+    this.task(() => {
+      const data = remote.get(p);
+      if (!data) throw Object.assign(new Error("550 No such file"), { code: 550 });
+      return data.length;
+    }),
+  );
   downloadTo = vi.fn((dest: string | Writable, from: string) =>
     this.task(async () => {
       const data = remote.get(from);
@@ -90,6 +117,12 @@ class FakeFtpClient {
       return { code: 250 };
     }),
   );
+  send = vi.fn((cmd: string) =>
+    this.task(() => {
+      if (cmd.startsWith("RNFR ") && remote.has(cmd.slice(5))) return { code: 350 };
+      throw Object.assign(new Error(FakeFtpClient.rnfrRefusal), { code: Number(FakeFtpClient.rnfrRefusal.slice(0, 3)) });
+    }),
+  );
   remove = vi.fn((p: string) => this.task(() => (remote.delete(p), { code: 250 })));
   sendIgnoringError = vi.fn((cmd: string) => this.task(() => ({ code: 200, message: cmd })));
   ensureDir = vi.fn(() => this.task(() => undefined));
@@ -107,7 +140,7 @@ vi.mock("basic-ftp", () => ({
   FileType: { Unknown: 0, File: 1, Directory: 2, SymbolicLink: 3 },
 }));
 
-const { FtpSession, permissionsToOctal } = await import("./ftp-session.js");
+const { FtpSession, permissionsToOctal, provesAbsence } = await import("./ftp-session.js");
 const { TransferCanceledError } = await import("./base-session.js");
 
 const profile: ConnectionProfile = {
@@ -125,6 +158,9 @@ const profile: ConnectionProfile = {
 let dir: string;
 beforeEach(async () => {
   FakeFtpClient.instances = [];
+  FakeFtpClient.listsDots = true;
+  FakeFtpClient.unreadableDir = null;
+  FakeFtpClient.rnfrRefusal = "550 RNFR command failed.";
   remote.clear();
   dir = await fs.mkdtemp(path.join(os.tmpdir(), "nexus-ftp-"));
 });
@@ -224,6 +260,148 @@ describe("FtpSession", () => {
     } finally {
       FakeFtpClient.hangOn = null;
     }
+  });
+
+  it("stats through SIZE and MDTM, or the listing when the server lacks them", async () => {
+    remote.set("/home/a.txt", Buffer.from("aaa"));
+    const session = await FtpSession.connect("s", profile, "pw");
+    expect(await session.stat("/home/a.txt")).toEqual({ size: 3, mtime: 1_700_000_001_000, isDir: false });
+    expect(await session.stat("/home/none")).toBeNull();
+    FakeFtpClient.hasMdtm = false;
+    try {
+      // Time unknown is 0, never a guess.
+      expect(await session.stat("/home/a.txt")).toEqual({ size: 3, mtime: 0, isDir: false });
+    } finally {
+      FakeFtpClient.hasMdtm = true;
+    }
+  });
+
+  it("doesn't take an unlisted dotfile for a missing one", async () => {
+    FakeFtpClient.listsDots = false;
+    remote.set("/home/a.txt", Buffer.from("aaa"));
+    const session = await FtpSession.connect("s", profile, "pw");
+    const browse = FakeFtpClient.instances[0]!;
+    browse.size.mockRejectedValueOnce(Object.assign(new Error("500 unknown command"), { code: 500 }));
+    await expect(session.stat("/home/.env")).rejects.toThrow(/doesn't say/);
+    browse.size.mockRejectedValueOnce(Object.assign(new Error("550 no such file"), { code: 550 }));
+    expect(await session.stat("/home/.env")).toBeNull();
+    browse.size.mockRejectedValueOnce(Object.assign(new Error("550 Could not get file size."), { code: 550 }));
+    await expect(session.stat("/home/.env")).rejects.toThrow(/doesn't say/);
+  });
+
+  it("doesn't take a refused SIZE and an empty listing of an unreadable folder for a missing file", async () => {
+    remote.set("/home/private/a.txt", Buffer.from("aaa"));
+    FakeFtpClient.unreadableDir = "/home/private";
+    const session = await FtpSession.connect("s", profile, "pw");
+    const browse = FakeFtpClient.instances[0]!;
+    browse.size.mockRejectedValueOnce(Object.assign(new Error("550 Could not get file size."), { code: 550 }));
+    await expect(session.stat("/home/private/a.txt")).rejects.toThrow(/doesn't say/);
+  });
+
+  /** A listing with a.txt in it but not b.txt, as from a server that hides b.txt or stopped early. */
+  async function incompleteListing(sizeError: [number, string]) {
+    remote.set("/home/a.txt", Buffer.from("aaa"));
+    const session = await FtpSession.connect("s", profile, "pw");
+    const browse = FakeFtpClient.instances[0]!;
+    browse.size.mockRejectedValue(Object.assign(new Error(sizeError.join(" ")), { code: sizeError[0] }));
+    browse.list.mockImplementation(async () => browse.parseList("0 .\n0 ..\n3 a.txt"));
+    return session;
+  }
+
+  it.each<[string, [number, string]]>([
+    ["SIZE is vague", [550, "Could not get file size."]],
+    ["there's no SIZE", [502, "not implemented"]],
+  ])("doesn't take an incomplete listing for a missing file when %s", async (_case, sizeError) => {
+    const session = await incompleteListing(sizeError);
+    // Really missing, but nothing the server says shows it.
+    await expect(session.stat("/home/b.txt")).rejects.toThrow(/doesn't say/);
+    FakeFtpClient.rnfrRefusal = "550 Sorry, but that file doesn't exist";
+    expect(await session.stat("/home/b.txt")).toBeNull();
+    remote.set("/home/b.txt", Buffer.from("hidden"));
+    await expect(session.stat("/home/b.txt")).rejects.toThrow(/doesn't say/);
+  });
+
+  it.each(["500 what?", "550 Permission denied"])("needs a clear refusal of the path itself, not %s", async (refusal) => {
+    const session = await incompleteListing([502, "not implemented"]);
+    FakeFtpClient.rnfrRefusal = refusal;
+    await expect(session.stat("/home/b.txt")).rejects.toThrow(/doesn't say/);
+  });
+
+  it("doesn't move aside a file that turns up where nothing was", async () => {
+    const session = await FtpSession.connect("s", profile, "pw");
+    const src = path.join(dir, "a");
+    await fs.writeFile(src, "new");
+    const upload = (found: "absent" | undefined) =>
+      session.upload(src, "/home/a", () => {}, new AbortController().signal, async () => {
+        remote.set("/home/a", Buffer.from("theirs"));
+        // A server that won't rename onto an existing file.
+        transferClients()[0]!.rename.mockRejectedValueOnce(new Error("553 File exists"));
+        return found;
+      });
+    await expect(upload("absent")).rejects.toMatchObject({ conflict: { reason: "destination-unverified" } });
+    expect([...remote].map(([k, v]) => [k, v.toString()])).toEqual([["/home/a", "theirs"]]);
+    await upload(undefined); // agreed to: swapped as before
+    expect([...remote].map(([k, v]) => [k, v.toString()])).toEqual([["/home/a", "new"]]);
+  });
+
+  it.each<[string, string, string[], boolean]>([
+    ["only vague 550s", "/srv/a", ["550 Could not get file size.", "550 RNFR command failed."], false],
+    ["no 550 at all", "/srv/a", [], false],
+    ["said to be missing", "/srv/a", ["550 /srv/a: No such file or directory"], true],
+    ["one reply vague, the other clear", "/srv/a", ["550 Can't check for file existence", "550 File not found"], true],
+    ["one reply missing, the other denied", "/srv/a", ["550 File not found", "550 Permission denied"], false],
+    ["missing or refused, the server won't say which", "/srv/a", ["550 Unavailable (not found, no access)."], false],
+    ["a path that reads like a refusal", "/srv/access/a", ["550 /srv/access/a: No such file"], true],
+    ["a path that reads like absence", "/srv/not found/a", ["550 /srv/not found/a: failed"], false],
+    ["a repeated name that reads like absence", "/srv/not found", ["550 not found: failed"], false],
+  ])("proof of absence: %s", (_case, remotePath, refusals, proven) => {
+    expect(provesAbsence(remotePath, refusals)).toBe(proven);
+  });
+
+  it("lets a save check the file's contents once uploaded, without deadlocking, and stops if it refuses", async () => {
+    remote.set("/home/a", Buffer.from("old"));
+    const session = await FtpSession.connect("s", profile, "pw");
+    const src = path.join(dir, "a");
+    await fs.writeFile(src, "new");
+    const seen: string[] = [];
+    const save = session.putFile(src, "/home/a", async (reader) => {
+      expect([...remote.keys()].some((k) => k.endsWith(".nexus-part"))).toBe(true);
+      remote.set("/home/a", Buffer.from("theirs"));
+      seen.push((await reader.readFile("/home/a", 1024)).toString());
+      await reader.fetch("/home/a", path.join(dir, "check"));
+      seen.push(await fs.readFile(path.join(dir, "check"), "utf-8"));
+      throw new Error("changed");
+    });
+    await expect(save).rejects.toThrow("changed");
+    expect(seen).toEqual(["theirs", "theirs"]);
+    expect([...remote].map(([k, v]) => [k, v.toString()])).toEqual([["/home/a", "theirs"]]);
+  });
+
+  it("still finishes an agreed save when the check stopped reading part-way", async () => {
+    remote.set("/home/a", Buffer.from("a much longer file"));
+    const session = await FtpSession.connect("s", profile, "pw");
+    const src = path.join(dir, "a");
+    await fs.writeFile(src, "new");
+    await session.putFile(src, "/home/a", async (reader) => void (await reader.readFile("/home/a", 4)));
+    expect([...remote].map(([k, v]) => [k, v.toString()])).toEqual([["/home/a", "new"]]);
+    expect(transferClients()).toHaveLength(2);
+  });
+
+  it("checks right before replacing: a refusal keeps the old file and removes the temp one", async () => {
+    remote.set("/home/a", Buffer.from("old"));
+    const session = await FtpSession.connect("s", profile, "pw");
+    const src = path.join(dir, "a");
+    await fs.writeFile(src, "new");
+    const refuse = async () => {
+      expect(await session.stat("/home/a")).toMatchObject({ size: 3 }); // must not deadlock with the transfer
+      throw new Error("changed");
+    };
+    const signal = new AbortController().signal;
+    await expect(session.upload(src, "/home/a", () => {}, signal, refuse)).rejects.toThrow("changed");
+    expect([...remote].map(([k, v]) => [k, v.toString()])).toEqual([["/home/a", "old"]]);
+    await expect(session.download("/home/a", src, () => {}, signal, refuse)).rejects.toThrow("changed");
+    expect(await fs.readFile(src, "utf-8")).toBe("new");
+    expect(await fs.readdir(dir)).toEqual(["a"]);
   });
 
   it("closes the browse client when connecting fails", async () => {

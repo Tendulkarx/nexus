@@ -6,13 +6,22 @@
  *
  * Split with the buttons on the tab bar, a pane's right-click menu, or File ›
  * Split Right / Split Down (⌘D / ⇧⌘D), which arrive as SPLIT_TERMINAL_EVENT
- * and are handled only by the visible TerminalTabs of the active session tab.
+ * and are handled only by the visible TerminalTabs of the active session tab,
+ * and not while typing in a field outside it.
  *
  * The focused pane shows its actions (Broadcast, macro, snippets, reset) in
  * this tab bar through a portal slot; a lone pane has no header of its own.
  */
 import * as React from "react";
-import { Columns2Icon, PlusIcon, Rows2Icon, XIcon } from "lucide-react";
+import {
+  ChevronDownIcon,
+  ChevronUpIcon,
+  Columns2Icon,
+  PlusIcon,
+  Rows2Icon,
+  SquareTerminalIcon,
+  XIcon,
+} from "lucide-react";
 import { cn } from "@renderer/lib/cn";
 import { Button, PanelGroup, Panel } from "@renderer/lib/ui";
 import { useIsSessionFrontmost } from "@renderer/lib/open-sessions-store";
@@ -21,6 +30,7 @@ import { confirmLiveClose } from "@renderer/lib/session-prompts";
 import { closeTerminalPrompt } from "@renderer/lib/close-confirmation";
 import { isSessionLive } from "@renderer/lib/session-status";
 import { otherTabs, rovingTarget } from "@renderer/lib/tab-navigation";
+import { isTypingOutside } from "@renderer/workspace/files/pane-registry";
 import { TerminalPane } from "./terminal-pane";
 import { canSplit, closePane, singlePane, splitPane, type SplitDirection, type TabLayout } from "./terminal-layout";
 import type { SessionInfo } from "@shared/ipc-contract";
@@ -30,6 +40,10 @@ import { formatAccelerator } from "@shared/shortcuts";
 interface TerminalTabsProps {
   session: SessionInfo;
   isVisible: boolean;
+  /** Only the tab bar shows; the shells keep running under it. */
+  collapsed?: boolean;
+  /** Leaves out the collapse button when the terminal has the tab to itself. */
+  onToggleCollapsed?: () => void;
 }
 
 interface TerminalTab {
@@ -49,7 +63,12 @@ const CMD_CLOSE = 2;
 const CMD_CLOSE_OTHERS = 3;
 
 /** Memoised: WorkspaceView re-renders (view switches, status) don't reach the terminals unless their props change. */
-export const TerminalTabs = React.memo(function TerminalTabs({ session, isVisible }: TerminalTabsProps) {
+export const TerminalTabs = React.memo(function TerminalTabs({
+  session,
+  isVisible,
+  collapsed = false,
+  onToggleCollapsed,
+}: TerminalTabsProps) {
   const splitRight = usePreferences((p) => p.shortcuts.splitRight);
   const splitDown = usePreferences((p) => p.shortcuts.splitDown);
   const [tabs, setTabs] = React.useState<TerminalTab[]>(() => [newTab()]);
@@ -62,6 +81,7 @@ export const TerminalTabs = React.memo(function TerminalTabs({ session, isVisibl
   // A popped-out session window has no tab list (the session isn't in its store): this terminal is the only one.
   const sessionFrontmost = useIsSessionFrontmost(session.sessionId);
   const isFrontmost = isVisible && sessionFrontmost;
+  const root = React.useRef<HTMLDivElement>(null);
   const [toolbarSlot, setToolbarSlot] = React.useState<HTMLDivElement | null>(null);
   const tabButtons = React.useRef(new Map<string, HTMLButtonElement>());
 
@@ -81,6 +101,7 @@ export const TerminalTabs = React.memo(function TerminalTabs({ session, isVisibl
     const tab = newTab();
     setTabs((prev) => [...prev, tab]);
     setActiveId(tab.id);
+    if (collapsed) onToggleCollapsed?.();
   }
 
   /** Closes tabs now (never the last one); the nearest tab to the right, then the last, takes over. */
@@ -195,14 +216,24 @@ export const TerminalTabs = React.memo(function TerminalTabs({ session, isVisibl
 
   React.useEffect(() => {
     if (!isFrontmost) return;
-    const handler = (e: Event) => split((e as CustomEvent<SplitTerminalEventDetail>).detail.direction);
+    const handler = (e: Event) => {
+      // ⌘D while typing in the editor (or any other field) mustn't start a shell.
+      if (isTypingOutside(root.current)) return;
+      split((e as CustomEvent<SplitTerminalEventDetail>).detail.direction);
+    };
     window.addEventListener(SPLIT_TERMINAL_EVENT, handler);
     return () => window.removeEventListener(SPLIT_TERMINAL_EVENT, handler);
   }, [isFrontmost, split]);
 
   return (
-    <div className="terminal-surface h-full flex flex-col">
-      <div className="flex items-center gap-1 px-2 pt-1 bg-[var(--bg-secondary)] border-b border-separator shrink-0 overflow-x-auto">
+    <div ref={root} className="h-full flex flex-col">
+      <div
+        className={cn(
+          "flex h-8 items-center gap-1 px-2 bg-chrome shrink-0 overflow-x-auto",
+          !collapsed && "border-b border-separator",
+        )}
+      >
+        <SquareTerminalIcon className="mr-0.5 size-3.5 shrink-0 text-support-magenta" aria-hidden="true" />
         <div role="tablist" aria-label="Terminals" className="flex items-center gap-1 min-w-0">
           {tabs.map((tab) => {
             const selected = activeId === tab.id;
@@ -210,8 +241,8 @@ export const TerminalTabs = React.memo(function TerminalTabs({ session, isVisibl
               <div
                 key={tab.id}
                 className={cn(
-                  "group flex items-center shrink-0 rounded-t-medium transition-colors",
-                  selected ? "bg-[var(--bg)] text-primary" : "text-secondary hover:text-primary",
+                  "group flex items-center shrink-0 rounded-medium transition-colors",
+                  selected ? "bg-control text-primary" : "text-secondary hover:bg-control-subtle hover:text-primary",
                 )}
                 onAuxClick={(e) => {
                   if (e.button === 1) void requestCloseTab(tab.id);
@@ -227,10 +258,13 @@ export const TerminalTabs = React.memo(function TerminalTabs({ session, isVisibl
                   role="tab"
                   aria-selected={selected}
                   tabIndex={selected ? 0 : -1}
-                  onClick={() => selectTab(tab.id)}
+                  onClick={() => {
+                    selectTab(tab.id);
+                    if (collapsed) onToggleCollapsed?.();
+                  }}
                   onKeyDown={(e) => onTabKeyDown(e, tab.id)}
                   className={cn(
-                    "flex items-center gap-1.5 rounded-t-medium py-1 text-xs outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-accent",
+                    "flex items-center gap-1.5 rounded-medium py-1 text-xs outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-accent",
                     tabs.length > 1 ? "pl-2.5 pr-1" : "px-2.5",
                   )}
                 >
@@ -257,10 +291,17 @@ export const TerminalTabs = React.memo(function TerminalTabs({ session, isVisibl
             );
           })}
         </div>
-        <Button variant="transparent" size="small" iconOnly onClick={addTab} aria-label="New terminal" className="size-6">
+        <Button
+          variant="transparent"
+          size="small"
+          iconOnly
+          onClick={addTab}
+          aria-label="New terminal"
+          className="size-6"
+        >
           <PlusIcon className="size-3.5 text-secondary" />
         </Button>
-        <div className="ml-auto flex items-center gap-0.5 pl-2 pb-0.5">
+        <div className="ml-auto flex items-center gap-0.5 pl-2">
           {/* The focused pane's own actions and status (portalled in by TerminalPane). */}
           <div ref={setToolbarSlot} className="flex items-center gap-0.5" />
           <span className="mx-1 h-4 w-px bg-separator" aria-hidden="true" />
@@ -269,7 +310,7 @@ export const TerminalTabs = React.memo(function TerminalTabs({ session, isVisibl
             size="small"
             iconOnly
             className="size-6"
-            disabled={!canSplit(activeTab.layout, "horizontal")}
+            disabled={collapsed || !canSplit(activeTab.layout, "horizontal")}
             onClick={() => split("horizontal")}
             aria-label="Split right"
             title={`Split right (${formatAccelerator(splitRight)})`}
@@ -281,17 +322,35 @@ export const TerminalTabs = React.memo(function TerminalTabs({ session, isVisibl
             size="small"
             iconOnly
             className="size-6"
-            disabled={!canSplit(activeTab.layout, "vertical")}
+            disabled={collapsed || !canSplit(activeTab.layout, "vertical")}
             onClick={() => split("vertical")}
             aria-label="Split down"
             title={`Split down (${formatAccelerator(splitDown)})`}
           >
             <Rows2Icon className="size-3.5 text-secondary" />
           </Button>
+          {onToggleCollapsed && (
+            <Button
+              variant="transparent"
+              size="small"
+              iconOnly
+              className="size-6"
+              onClick={onToggleCollapsed}
+              aria-expanded={!collapsed}
+              aria-label={collapsed ? "Expand terminal" : "Collapse terminal"}
+              title={collapsed ? "Expand terminal" : "Collapse terminal (it keeps running)"}
+            >
+              {collapsed ? (
+                <ChevronUpIcon className="size-3.5 text-secondary" />
+              ) : (
+                <ChevronDownIcon className="size-3.5 text-secondary" />
+              )}
+            </Button>
+          )}
         </div>
       </div>
 
-      <div className="flex-1 min-h-0 relative">
+      <div className={cn("terminal-surface flex-1 min-h-0 relative", collapsed && "hidden")}>
         {tabs.map((tab) => {
           const multi = tab.layout.panes.length > 1;
           const tabSelected = activeId === tab.id;
@@ -315,7 +374,6 @@ export const TerminalTabs = React.memo(function TerminalTabs({ session, isVisibl
                           session={session}
                           paneId={paneId}
                           isVisible={isFrontmost && tabSelected}
-                          isActivePane={isActivePane}
                           showHeader={multi}
                           toolbarSlot={tabSelected && isActivePane ? toolbarSlot : null}
                           closeLabel={multi ? "Close Pane" : tabs.length > 1 ? "Close Tab" : null}
@@ -324,6 +382,7 @@ export const TerminalTabs = React.memo(function TerminalTabs({ session, isVisibl
                           canSplitDown={canSplit(tab.layout, "vertical")}
                           onSplit={(direction) => splitAt(tab.id, paneId, direction)}
                           onLiveChange={onLiveChange}
+                          onExpand={collapsed ? onToggleCollapsed : undefined}
                         />
                       </div>
                     </Panel>

@@ -24,19 +24,13 @@ export function SplitView({
   maxSize = 40,
 }: SplitViewProps) {
   return (
-    <Rx direction="horizontal" autoSaveId={storageKey} className="flex h-full">
-      <RxPanel
-        defaultSize={defaultSize}
-        minSize={minSize}
-        maxSize={maxSize}
-        className="min-w-0 border-r border-separator"
-      >
+    <Rx direction="horizontal" autoSaveId={storageKey} className="flex h-full bg-shell" data-vibrant-sidebar="">
+      <RxPanel defaultSize={defaultSize} minSize={minSize} maxSize={maxSize} className="min-w-0">
         {sidebar}
       </RxPanel>
-      <PanelResizeHandle className="w-px bg-separator hover:bg-accent/50 transition-colors" />
-      {/* Opaque even where the window shows vibrancy behind a translucent sidebar (styles.css). */}
-      <RxPanel className="min-w-0" data-opaque-content="">
-        {children}
+      <PanelResizeHandle className="w-1 rounded-full hover:bg-focus transition-colors" />
+      <RxPanel className="min-w-0 py-1.5 pr-1.5">
+        <div className="panel h-full">{children}</div>
       </RxPanel>
     </Rx>
   );
@@ -142,7 +136,7 @@ export function SidebarListItem<T>({ item, icon, title, accessory }: SidebarList
       className={cn(
         "flex items-center gap-2 rounded-medium px-2 py-1.5 text-sm text-left transition-colors",
         focusRing,
-        selected ? "bg-accent/15 text-accent" : "text-secondary hover:bg-control-subtle hover:text-primary",
+        selected ? "bg-control text-primary" : "text-secondary hover:bg-control-subtle hover:text-primary",
       )}
     >
       {icon && <span className="shrink-0">{icon}</span>}

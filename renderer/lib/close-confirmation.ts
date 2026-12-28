@@ -61,6 +61,32 @@ export function closeTabsPrompt(live: readonly SessionLabelFields[], tabCount: n
   return { title, description: `${live.length} live sessions will be closed: ${shown}.`, confirmLabel: "Close" };
 }
 
+export function closeDocumentPrompt(name: string): ClosePrompt {
+  return {
+    title: `Close ${name} without saving?`,
+    description: "Your changes haven't been saved to the server and will be lost.",
+    confirmLabel: "Discard Changes",
+  };
+}
+
+export function reloadDocumentPrompt(name: string): ClosePrompt {
+  return {
+    title: `Reload ${name}?`,
+    description: "Your unsaved changes will be replaced by the server's copy.",
+    confirmLabel: "Discard and Reload",
+  };
+}
+
+/** Closing session tabs that have files with unsaved changes. Also stands in for the live-session prompt. */
+export function discardDocumentsPrompt(names: readonly string[]): ClosePrompt {
+  const shown = names.length > 3 ? `${names.slice(0, 3).join(", ")} and ${names.length - 3} more` : names.join(", ");
+  return {
+    title: names.length === 1 ? "Discard unsaved changes?" : `Discard changes to ${names.length} files?`,
+    description: `Not saved to the server: ${shown}. Closing the session loses these changes.`,
+    confirmLabel: "Discard and Close",
+  };
+}
+
 export type TerminalCloseTarget =
   | { kind: "pane" }
   | { kind: "tab"; label: string; shells: number }

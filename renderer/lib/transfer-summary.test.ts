@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 
-import { addSummaries, formatTransferSummary, summariseTransfers, transferPercent } from "./transfer-summary.js";
+import { formatTransferSummary, summariseTransfers } from "./transfer-summary.js";
 
 describe("summariseTransfers", () => {
   it("counts queued and running transfers and their bytes, ignoring finished ones", () => {
@@ -32,14 +32,5 @@ describe("formatTransferSummary", () => {
   it("shows the count and overall percent", () => {
     expect(formatTransferSummary({ count: 2, transferred: 90, total: 200 })).toBe("2 transfers · 45%");
     expect(formatTransferSummary({ count: 1, transferred: 0, total: 0 })).toBe("1 transfer");
-  });
-
-  it("adds sessions together", () => {
-    const total = addSummaries([
-      { count: 1, transferred: 10, total: 100 },
-      { count: 2, transferred: 40, total: 100 },
-    ]);
-    expect(total).toEqual({ count: 3, transferred: 50, total: 200 });
-    expect(transferPercent(total)).toBe(25);
   });
 });

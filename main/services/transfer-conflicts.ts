@@ -4,8 +4,10 @@
  *
  * Remote targets are found by listing each parent folder once (works the same
  * for SFTP and FTP, which has no portable stat); local targets are lstat'ed.
- * A folder that doesn't exist (or can't be listed) simply has no conflicts:
- * the transfer itself reports any real permission problem.
+ * Those found are then stat'ed, the way a transfer checks its destination
+ * (transfer-manager.ts), so the two agree on size and time.
+ * A folder that doesn't exist (or can't be listed) shows no conflicts here:
+ * the transfer looks at its destination itself, and stops to ask if it can't.
  */
 import * as fsp from "fs/promises";
 import * as posix from "path/posix";
@@ -21,7 +23,7 @@ import type {
 
 const STAT_CONCURRENCY = 16;
 
-type ListingSession = Pick<BaseSession, "list">;
+type ListingSession = Pick<BaseSession, "list" | "stat">;
 
 export async function checkRemoteConflicts(session: ListingSession, targets: string[]): Promise<TransferConflict[]> {
   const byParent = new Map<string, Set<string>>();
@@ -37,17 +39,18 @@ export async function checkRemoteConflicts(session: ListingSession, targets: str
     try {
       entries = (await session.list(parent)).entries;
     } catch {
-      return; // missing folder: nothing to overwrite
+      return; // missing or unreadable: the transfer finds out which
     }
-    for (const entry of entries) {
-      if (!names.has(entry.name)) continue;
-      found.set(posix.join(parent, entry.name), {
-        target: posix.join(parent, entry.name),
-        size: entry.size,
-        mtime: entry.mtime,
-        isDir: entry.isDir,
-      });
-    }
+    await mapLimit(
+      entries.filter((entry) => names.has(entry.name)),
+      STAT_CONCURRENCY,
+      async (entry) => {
+        const target = posix.join(parent, entry.name);
+        const stamp = await session.stat(target).catch(() => null);
+        const { size, mtime, isDir } = stamp ?? entry;
+        found.set(target, { target, size, mtime, isDir });
+      },
+    );
   });
   // Keep the caller's order (and each target's exact spelling).
   return targets.flatMap((t) => {

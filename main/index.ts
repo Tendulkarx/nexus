@@ -4,16 +4,23 @@
 import { pathToFileURL } from "url";
 
 import { app, BrowserWindow, Menu, shell, dialog, nativeTheme, ipcMain, protocol, net, screen } from "electron";
-import type { BaseWindow, MenuItemConstructorOptions, MessageBoxOptions } from "electron";
+import type {
+  BaseWindow,
+  MenuItemConstructorOptions,
+  MessageBoxOptions,
+  MessageBoxSyncOptions,
+  WebContents,
+} from "electron";
 
 import { buildMenuTemplate } from "./app-menu.js";
 import { registerHandlers } from "./handlers/index.js";
-import { quitWarning, settleWithin } from "./quit-flow.js";
+import { UNFINISHED_TRANSFERS_NOTE, confirmLoss, quitWarning, settleWithin, unsavedWarning } from "./quit-flow.js";
 import { isExternalLinkAllowed } from "./windows/app-url.js";
 import { getPreloadPath, getWindowUrl, isOwnAppUrl } from "./windows/window-paths.js";
 import { openSettingsWindow } from "./windows/settings-window.js";
 import { connectionSyncService } from "./services/connection-sync-service.js";
-import { editManager } from "./services/edit-manager.js";
+import { editManager, type UnsyncedReview } from "./services/edit-manager.js";
+import { reportKeptOnQuit } from "./services/edit-prompts.js";
 import { cleanupDragDownloads, prepareDragDownload } from "./services/drag-download.js";
 import { flushAllDataStores } from "./services/data-store.js";
 import { emitToRenderer } from "./services/ipc-emitter.js";
@@ -26,6 +33,7 @@ import { serverManager } from "./services/servers/server-manager.js";
 import { appSettingsStore } from "./services/app-settings-store.js";
 import { authPrompts } from "./services/auth-prompts.js";
 import { transferManager } from "./services/transfer-manager.js";
+import { unsavedDocuments, type DocumentsReview } from "./services/unsaved-documents.js";
 import { createWindowStateStorage, fitToWorkArea, trackWindowState, type Rect } from "./services/window-state.js";
 import { logger } from "./logger.js";
 import { IPC } from "../renderer/shared/ipc-contract.js";
@@ -78,6 +86,7 @@ function start(): void {
     setupApplicationMenu((await appSettingsStore.getPreferences()).shortcuts);
     appSettingsStore.onPreferencesChanged((prefs) => setupApplicationMenu(prefs.shortcuts));
     registerDragDownloadProtocol();
+    void transferManager.restore();
     try {
       await createMainWindow();
     } catch (error) {
@@ -141,7 +150,7 @@ async function buildMainWindow(): Promise<BrowserWindow> {
     // hidden-title-bar, vibrancy-backed window rather than Electron's plain
     // default titled window.
     titleBarStyle: "hiddenInset",
-    trafficLightPosition: { x: 16, y: 16 },
+    trafficLightPosition: { x: 16, y: 14 },
     vibrancy: "sidebar",
     visualEffectState: "active",
     backgroundColor: "#00000000",
@@ -254,11 +263,33 @@ function registerNavigationGuards(): void {
     };
     contents.on("will-navigate", guard);
     contents.on("will-redirect", guard);
+    // The renderer's beforeunload guard (lib/editor-documents.ts) stops a window closing or
+    // reloading with unsaved documents; Electron shows nothing by itself, so ask here.
+    contents.on("will-prevent-unload", (event) => {
+      // Agreed to already, by quitting. Not so for a window that never confirmed it had stopped taking changes.
+      const agreed = unsavedDocuments.mayDiscard(contents);
+      if (agreed || confirmDiscardUnsaved(contents)) event.preventDefault(); // let it unload
+      else if (quitState === "done") resumeAfterQuit(); // the quit stops here
+    });
     contents.on("will-attach-webview", (event) => {
       event.preventDefault();
       logger.warn("main", "Blocked <webview>");
     });
   });
+}
+
+function confirmDiscardUnsaved(contents: WebContents): boolean {
+  const options: MessageBoxSyncOptions = {
+    type: "warning",
+    message: "Discard unsaved changes?",
+    detail: "Files open in this window have changes that aren't saved to the server.",
+    buttons: ["Cancel", "Discard Changes"],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+  };
+  const win = BrowserWindow.fromWebContents(contents);
+  return (win ? dialog.showMessageBoxSync(win, options) : dialog.showMessageBoxSync(options)) === 1;
 }
 
 // ── Native bridge handlers ──────────────────────────────────────────────
@@ -356,6 +387,23 @@ function registerLifecycleHandlers(): void {
     event.preventDefault();
     if (quitState === "running") void quitGracefully();
   });
+
+  // Every window is closed and nothing can stop the quit any more, so the external editors' local copies can go.
+  // One that was saved after the user answered is kept, and Nexus stays long enough to say where.
+  app.on("will-quit", (event) => {
+    const kept = editManager.finishQuit();
+    if (kept.length === 0) return;
+    event.preventDefault();
+    reportKeptOnQuit(kept)
+      .catch((error) => logger.error("main", "Couldn't report kept edits", error))
+      .finally(() => app.quit());
+  });
+}
+
+function resumeAfterQuit(): void {
+  quitState = "running";
+  unsavedDocuments.release();
+  editManager.cancelQuit();
 }
 
 async function quitGracefully(): Promise<void> {
@@ -365,9 +413,10 @@ async function quitGracefully(): Promise<void> {
     confirmed = await confirmQuit();
   } catch (error) {
     logger.error("main", "Quit confirmation failed; quitting anyway", error);
+    editManager.beginQuit(null); // nobody was asked, so copies with changes stay
   }
   if (!confirmed) {
-    quitState = "running";
+    resumeAfterQuit();
     return;
   }
   quitState = "cleaning";
@@ -378,23 +427,56 @@ async function quitGracefully(): Promise<void> {
   app.quit();
 }
 
-/** Asks before quitting with live sessions or running transfers (Settings › Sessions can turn this off). */
-async function confirmQuit(): Promise<boolean> {
+interface UnsavedWork {
+  documents: DocumentsReview;
+  edits: UnsyncedReview;
+}
+
+/**
+ * Asks what quitting may lose. The in-app editors take no changes from before the question until the quit is over or
+ * called off. External editors can't be held, so a copy saved while the question is open is asked about again, and
+ * one saved after it is kept (finishQuit).
+ */
+function confirmQuit(): Promise<boolean> {
+  return confirmLoss<UnsavedWork>({
+    look: async () => {
+      const documents = await unsavedDocuments.hold();
+      return { documents, edits: editManager.reviewUnsynced() };
+    },
+    ask: askToQuit,
+    commit: ({ documents, edits }) => {
+      if (!unsavedDocuments.unchangedSince(documents) || !editManager.beginQuit(edits)) return false;
+      unsavedDocuments.agree(documents);
+      return true;
+    },
+  });
+}
+
+/**
+ * Asks before quitting with live sessions or running transfers (Settings › Sessions can turn this
+ * off), and always when files have unsaved changes.
+ */
+async function askToQuit({ documents, edits }: UnsavedWork, again: boolean): Promise<boolean> {
   const prefs = await appSettingsStore.getPreferences();
-  if (!prefs.sessions.confirmBeforeQuit) return true;
-  const warning = quitWarning(sessionManager.list().length, transferManager.getActiveSummary().count);
-  if (!warning) return true;
+  const unsaved = unsavedWarning(documents.documents + edits.size);
+  const transfers = transferManager.getActiveSummary().count;
+  const live = prefs.sessions.confirmBeforeQuit
+    ? quitWarning(sessionManager.list().length, transfers)
+    : null;
+  if (!unsaved && !live) return true;
 
   const options: MessageBoxOptions = {
     type: "warning",
     message: "Quit Nexus?",
-    detail: `${warning} Quitting closes them.`,
-    buttons: ["Cancel", "Quit"],
+    detail: [again && "A file changed while Nexus was asking.", unsaved && `${unsaved} Quitting discards them.`, live && `${live} Quitting closes them.${transfers > 0 ? ` ${UNFINISHED_TRANSFERS_NOTE}` : ""}`]
+      .filter(Boolean)
+      .join("\n\n"),
+    buttons: ["Cancel", unsaved ? "Discard and Quit" : "Quit"],
     defaultId: 0,
     cancelId: 0,
     noLink: true,
-    checkboxLabel: "Don't ask again",
-    checkboxChecked: false,
+    // Unsaved changes are always asked about, so there's nothing to turn off then.
+    ...(unsaved ? {} : { checkboxLabel: "Don't ask again", checkboxChecked: false }),
   };
   const { response, checkboxChecked } = await dialog.showMessageBox(options);
   if (response !== 1) return false;
@@ -408,8 +490,9 @@ async function confirmQuit(): Promise<boolean> {
 async function cleanUpForQuit(): Promise<void> {
   stopDockUpdates?.();
   authPrompts.cancelAll();
-  transferManager.cancelAll();
-  editManager.closeAll();
+  transferManager.pauseAll();
+  // Now, in case closing connections runs into the timeout; again below for any that finished meanwhile.
+  const savedTransfers = transferManager.flush().catch((error) => logger.error("main", "Couldn't save transfers", error));
   cleanupDragDownloads();
   terminalService.closeAll();
   scanService.cancelAll();
@@ -419,6 +502,8 @@ async function cleanUpForQuit(): Promise<void> {
     // Forwards first: remote ones need the SSH connection to cancel cleanly.
     portForwardManager.closeAll().finally(() => sessionManager.closeAll()),
   ]);
+  await savedTransfers;
+  await transferManager.flush().catch((error) => logger.error("main", "Couldn't save transfers", error));
   // Batched stores (activity log, recent folders) hold up to 250 ms of writes. A synchronous
   // will-quit hook in data-store.ts is the backstop if this is cut short by the timeout.
   await flushAllDataStores();

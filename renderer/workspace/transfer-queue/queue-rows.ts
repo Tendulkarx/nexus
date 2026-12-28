@@ -4,17 +4,19 @@
  * then finished ones newest first. Pure, so it's unit tested.
  */
 import type { TransferStatus } from "@shared/ipc-contract";
-import { isPending, type QueueItem } from "@renderer/lib/transfer-store";
+import type { QueueItem } from "@renderer/lib/transfer-store";
 
 export type QueueRow =
   | { kind: "item"; key: string; item: QueueItem }
   | { kind: "group"; key: string; groupId: string; name: string; items: QueueItem[]; status: TransferStatus };
 
-/** One status for a whole folder: running if any file runs, waiting if any waits, failed if any failed. */
+/** One status for a whole folder: running if any file runs, waiting if any waits, then whatever needs attention most. */
 export function groupStatus(items: readonly QueueItem[]): TransferStatus {
   if (items.some((i) => i.status === "active")) return "active";
   if (items.some((i) => i.status === "queued")) return "queued";
+  if (items.some((i) => i.status === "conflict")) return "conflict";
   if (items.some((i) => i.status === "error")) return "error";
+  if (items.some((i) => i.status === "paused")) return "paused";
   if (items.some((i) => i.status === "done")) return "done";
   return "canceled";
 }
@@ -62,5 +64,5 @@ export function buildQueueRows(items: readonly QueueItem[]): QueueRow[] {
 
 /** Whether a row has anything Clear Completed would remove. */
 export function hasClearable(items: readonly QueueItem[]): boolean {
-  return items.some((i) => !isPending(i.status) && i.status !== "error");
+  return items.some((i) => i.status === "done" || i.status === "canceled");
 }

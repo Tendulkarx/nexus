@@ -31,7 +31,7 @@ export function friendlyFsError(err: unknown): FriendlyError {
   if (/EEXIST|already exists/i.test(msg)) return { title: "Something with that name already exists.", kind: "exists" };
   if (/EBUSY|resource busy/i.test(msg)) return { title: "That file is in use by another program.", kind: "busy" };
   if (
-    /Session not found|not connected|No SFTP|ECONNRESET|socket hang up|Not connected|connection (?:lost|closed)/i.test(
+    /Session not found|No active session|not connected|No SFTP|ECONNRESET|socket hang up|Not connected|connection (?:lost|closed)/i.test(
       msg,
     )
   )

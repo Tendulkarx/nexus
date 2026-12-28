@@ -13,3 +13,4 @@ export * from "./switch";
 export * from "./segmented-control";
 export * from "./error-state";
 export * from "./protocol-badge";
+export * from "./resize-handle";

@@ -14,7 +14,7 @@ vi.mock("electron", () => ({
 vi.mock("../logger.js", () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 
 const editManager = { closeForSession: vi.fn() };
-const transferManager = { cancelForSession: vi.fn() };
+const transferManager = { pauseForSession: vi.fn() };
 const portForwardManager = { closeForSession: vi.fn(async () => undefined), start: vi.fn() };
 const sessionOwnership = { claim: vi.fn(), forget: vi.fn(), setOrphanHandler: vi.fn() };
 const autoStartSavedForwards = vi.fn(async () => []);
@@ -66,11 +66,11 @@ describe("session handlers", () => {
   });
 
   it("session:disconnect cancels the session's transfers and closes its edit watchers and forwards before the connection", async () => {
-    transferManager.cancelForSession.mockImplementation(() => void order.push("transfers"));
+    transferManager.pauseForSession.mockImplementation(() => void order.push("transfers"));
     editManager.closeForSession.mockImplementation(() => void order.push("edits"));
     portForwardManager.closeForSession.mockImplementation(async () => void order.push("forwards"));
     await handlers.get("session:disconnect")!({ sender }, { sessionId: "s1" });
-    expect(transferManager.cancelForSession).toHaveBeenCalledWith("s1");
+    expect(transferManager.pauseForSession).toHaveBeenCalledWith("s1");
     expect(editManager.closeForSession).toHaveBeenCalledWith("s1");
     expect(portForwardManager.closeForSession).toHaveBeenCalledWith("s1");
     expect(sessionOwnership.forget).toHaveBeenCalledWith("s1");

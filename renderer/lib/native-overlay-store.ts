@@ -16,7 +16,8 @@ function emit(): void {
   for (const listener of listeners) listener();
 }
 
-function subscribe(listener: () => void): () => void {
+/** Calls `listener` whenever the count changes. */
+export function subscribeNativeOverlays(listener: () => void): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
 }
@@ -44,5 +45,5 @@ export function useNativeOverlay(open: boolean): void {
 }
 
 export function useNativeOverlayCount(): number {
-  return React.useSyncExternalStore(subscribe, getNativeOverlayCount, getNativeOverlayCount);
+  return React.useSyncExternalStore(subscribeNativeOverlays, getNativeOverlayCount, getNativeOverlayCount);
 }

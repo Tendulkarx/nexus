@@ -17,7 +17,7 @@ export const Switch = React.forwardRef<HTMLButtonElement, SwitchProps>(
       className={cn(
         "relative inline-flex shrink-0 items-center rounded-full transition-colors",
         focusRing,
-        "bg-control data-[state=checked]:bg-accent disabled:opacity-40",
+        "bg-control data-[state=checked]:bg-accent-fill disabled:opacity-40",
         size === "small" ? "h-4 w-7" : "h-5 w-9",
         className,
       )}

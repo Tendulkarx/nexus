@@ -14,6 +14,7 @@ import {
   canReconnectUnattended,
   NEEDS_PASSWORD,
   reconnectSession,
+  ServerChangedError,
   wasDisconnectedByUser,
 } from "@renderer/lib/session-actions";
 import { reconnectDelayMs, RECONNECT_DELAYS_S } from "@renderer/lib/reconnect-policy";
@@ -78,6 +79,10 @@ export function useAutoReconnect(
         } catch (err) {
           if (stopped) return;
           lastError = errorMessage(err);
+          if (err instanceof ServerChangedError) {
+            setState({ phase: "gave-up", error: lastError }); // trying again can't help
+            return;
+          }
           if (lastError === NEEDS_PASSWORD) {
             setState(IDLE);
             return;

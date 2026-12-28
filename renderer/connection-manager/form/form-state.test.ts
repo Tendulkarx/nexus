@@ -6,6 +6,7 @@ import {
   connectionFormReducer,
   hasErrors,
   initialFormState,
+  passwordHint,
   toConnectionInput,
   validateConnectionForm,
   visibleErrors,
@@ -69,6 +70,15 @@ describe("connectionFormReducer", () => {
     expect(s.signIn.authType).toBe("agent");
     expect(s.jumpSignIn.username).toBe("jump");
     expect(s.jumpSignIn.authType).toBe("password");
+  });
+});
+
+describe("passwordHint", () => {
+  it("explains where optional passwords are requested for each sign-in flow", () => {
+    expect(passwordHint("telnet")).toMatch(/terminal if requested/);
+    expect(passwordHint("vnc")).toMatch(/if the server requires/);
+    expect(passwordHint("ftp")).toMatch(/asked each time/);
+    expect(passwordHint("ssh")).toMatch(/asked each time/);
   });
 });
 

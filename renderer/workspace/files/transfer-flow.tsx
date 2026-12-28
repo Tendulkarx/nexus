@@ -89,6 +89,7 @@ export function useTransferFlow(): TransferFlow {
       );
       const plan = planTransfers(request, conflicts, decision, listing?.entries.map((e) => e.name) ?? []);
 
+      const found = new Map(conflicts.map(({ target, ...stamp }) => [target, stamp]));
       const failures: string[] = [];
       const skippedReports: SkippedReport[] = [];
       let startedFolder = false;
@@ -102,12 +103,19 @@ export function useTransferFlow(): TransferFlow {
               direction,
               localPath: local,
               remotePath: remote,
-              name: targetName,
+              replaceExisting: found.has(target),
             });
             startedFolder = true;
             if (result.skipped.length > 0) skippedReports.push({ folder: targetName, skipped: result.skipped });
           } else {
-            const params = { sessionId, localPath: local, remotePath: remote, name: targetName };
+            const params = {
+              sessionId,
+              localPath: local,
+              remotePath: remote,
+              name: targetName,
+              // What the sheet showed, so a change made since stops the transfer instead of being overwritten.
+              expectedDestination: found.get(target) ?? null,
+            };
             await (direction === "upload" ? startUpload(params) : startDownload(params));
           }
         } catch (err) {

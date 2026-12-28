@@ -18,6 +18,8 @@ interface SnippetLibraryDialogProps {
   onOpenChange: (open: boolean) => void;
   /** When provided, each row gets a Run button that calls this with the snippet (or macro) to run. */
   onRun?: (snippet: CommandSnippet) => void;
+  /** Takes the keyboard focus back once the dialog has closed. */
+  onCloseFocus?: () => void;
 }
 
 interface EditState {
@@ -32,7 +34,7 @@ interface EditState {
 
 const EMPTY_EDIT: EditState = { id: null, name: "", command: "", tags: "", isMacro: false };
 
-export function SnippetLibraryDialog({ open, onOpenChange, onRun }: SnippetLibraryDialogProps) {
+export function SnippetLibraryDialog({ open, onOpenChange, onRun, onCloseFocus }: SnippetLibraryDialogProps) {
   const qc = useQueryClient();
   const [editing, setEditing] = React.useState<EditState | null>(null);
 
@@ -90,6 +92,7 @@ export function SnippetLibraryDialog({ open, onOpenChange, onRun }: SnippetLibra
       }}
       title="Snippets & Macros"
       size="medium"
+      onCloseFocus={onCloseFocus}
     >
       {editing ? (
         <div className="flex flex-col px-4 py-3 gap-1">

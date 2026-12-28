@@ -23,13 +23,20 @@ import { Writable } from "stream";
 
 import { Client, FileType, type AccessOptions, type FileInfo } from "basic-ftp";
 
-import { BaseSession, TransferCanceledError, type ProgressCallback } from "./base-session.js";
+import {
+  BaseSession,
+  TransferCanceledError,
+  type BeforeReplace,
+  type BeforeSave,
+  type ProgressCallback,
+} from "./base-session.js";
 import { PART_SUFFIX, uploadBackupPath, uploadTempPath } from "./sftp-transfer.js";
 import { logger } from "../../logger.js";
 import { Mutex } from "../concurrency.js";
+import { TransferConflictError } from "../transfer-checks.js";
 
 import type { ConnectionProfile } from "@shared/ipc-contract";
-import type { DirListing, FsEntry, SessionInfo } from "@shared/ipc-contract";
+import type { DirListing, FsEntry, SessionInfo, TransferFileStamp } from "@shared/ipc-contract";
 
 const canceled = () => new TransferCanceledError();
 
@@ -37,6 +44,22 @@ const canceled = () => new TransferCanceledError();
 export function permissionsToOctal(p: FileInfo["permissions"]): string | null {
   if (!p) return null;
   return `${p.user & 7}${p.group & 7}${p.world & 7}`;
+}
+
+const SAYS_MISSING = /no such file|not found|does(?: not|n't) exist|cannot find/i;
+const SAYS_REFUSED = /denied|permission|not permitted|not allowed|forbidden|access/i;
+
+/**
+ * Whether the server's 550s about `remotePath` say outright that nothing is there. A bare 550 also means "not
+ * readable" or "not a plain file", so wording that is vague, or mentions access as well, proves nothing. Servers often
+ * repeat the path, so a name in it that itself reads like "not found" is taken out first.
+ */
+export function provesAbsence(remotePath: string, refusals: readonly string[]): boolean {
+  const misleading = remotePath.split("/").filter((name) => SAYS_MISSING.test(name));
+  const wordings = refusals.map((refusal) => refusal.replaceAll(remotePath, "\0"));
+  const saysMissing = (wording: string) =>
+    SAYS_MISSING.test(misleading.reduce((text, name) => text.replaceAll(name, "\0"), wording));
+  return wordings.some(saysMissing) && !wordings.some((w) => SAYS_REFUSED.test(w));
 }
 
 export class FtpSession extends BaseSession {
@@ -87,6 +110,8 @@ export class FtpSession extends BaseSession {
       protocol: profile.protocol,
       host: profile.host,
       username: profile.username,
+      port: profile.port || 21,
+      jumpHost: null,
       homeDir: home || "/",
       supportsTerminal: false,
       kind: "file",
@@ -132,7 +157,7 @@ export class FtpSession extends BaseSession {
         } finally {
           client.trackProgress();
           signal?.removeEventListener("abort", onAbort);
-          if (client.closed) this.transferClientDead = true;
+          if (client.closed && this.transferClient === client) this.transferClientDead = true;
         }
       },
       signal,
@@ -157,6 +182,54 @@ export class FtpSession extends BaseSession {
     return { path: remotePath, entries };
   }
 
+  /**
+   * FTP has no stat. SIZE and MDTM answer for a file (to the second, following links); when either isn't
+   * supported or refuses, the parent's listing decides, where times are often only to the minute.
+   * When it isn't listed, throws unless the server refuses the path itself and says in words that it doesn't
+   * exist (see provesAbsence). The listing never counts as proof: it can be filtered or cut short.
+   */
+  async stat(remotePath: string): Promise<TransferFileStamp | null> {
+    return this.withBrowseClient(async (c) => {
+      let size: number | null = null;
+      let refusal: string | null = null;
+      try {
+        size = await c.size(remotePath);
+        const modified = (await c.lastMod(remotePath)).getTime();
+        if (Number.isFinite(modified)) return { size, mtime: modified, isDir: false };
+      } catch (err) {
+        if (c.closed) throw err;
+        if ((err as { code?: unknown }).code === 550) refusal = err instanceof Error ? err.message : String(err);
+      }
+      const items = await c.list(posix.dirname(remotePath));
+      const found = items.find((i) => i.name === posix.basename(remotePath));
+      if (!found) {
+        if (size !== null) return { size, mtime: 0, isDir: false };
+        const probe = await this.probeRename(c, remotePath);
+        const refusals = [refusal, probe.refusal].filter((r) => r !== null);
+        if (probe.exists || probe.refusal === null || !provesAbsence(remotePath, refusals)) {
+          throw new Error(`The server doesn't say whether ${remotePath} exists`);
+        }
+        return null;
+      }
+      return { size: found.size, mtime: found.modifiedAt?.getTime() ?? 0, isDir: found.type === FileType.Directory };
+    });
+  }
+
+  /**
+   * Asks about the path itself with RNFR, which servers accept only for something that exists, even if it's
+   * unreadable or left out of listings. Nothing is renamed without an RNTO. `refusal` is the server's 550, if any.
+   */
+  private async probeRename(client: Client, remotePath: string): Promise<{ exists: boolean; refusal: string | null }> {
+    try {
+      await client.send(`RNFR ${remotePath}`);
+      return { exists: true, refusal: null };
+    } catch (err) {
+      if (client.closed) throw err;
+      const refused = (err as { code?: unknown }).code === 550;
+      return { exists: false, refusal: refused ? (err instanceof Error ? err.message : String(err)) : null };
+    }
+  }
+
   async mkdir(remotePath: string): Promise<void> {
     await this.withBrowseClient((c) => c.ensureDir(remotePath));
   }
@@ -177,9 +250,10 @@ export class FtpSession extends BaseSession {
     remotePath: string,
     onProgress: ProgressCallback,
     signal: AbortSignal,
+    beforeReplace?: BeforeReplace,
   ): Promise<void> {
     const total = (await fsp.stat(localPath)).size;
-    await this.atomicUpload(localPath, remotePath, (bytes) => onProgress(bytes, total), signal);
+    await this.atomicUpload(localPath, remotePath, (bytes) => onProgress(bytes, total), signal, beforeReplace);
   }
 
   async download(
@@ -187,6 +261,7 @@ export class FtpSession extends BaseSession {
     localPath: string,
     onProgress: ProgressCallback,
     signal: AbortSignal,
+    beforeReplace?: BeforeReplace,
   ): Promise<void> {
     const part = localPath + PART_SUFFIX;
     try {
@@ -200,6 +275,7 @@ export class FtpSession extends BaseSession {
         client.trackProgress((info) => onProgress(info.bytes, total));
         await client.downloadTo(part, remotePath);
       });
+      await beforeReplace?.();
       if (signal.aborted) throw canceled();
       await fsp.rename(part, localPath);
     } catch (err) {
@@ -209,34 +285,45 @@ export class FtpSession extends BaseSession {
   }
 
   async readFile(remotePath: string, maxBytes: number): Promise<Buffer> {
-    return this.withTransferClient(undefined, async (client) => {
-      const chunks: Buffer[] = [];
-      let total = 0;
-      let capped = false;
-      const sink = new Writable({
-        write: (chunk: Buffer, _enc, cb) => {
-          chunks.push(chunk);
-          total += chunk.length;
-          if (total >= maxBytes && !capped) {
-            capped = true;
-            this.transferClientDead = true; // aborting mid-download taints the client
-            sink.destroy();
-          }
-          cb();
-        },
-      });
-      try {
-        await client.downloadTo(sink, remotePath);
-      } catch (err) {
-        if (!capped) throw err;
-      }
-      return Buffer.concat(chunks).subarray(0, maxBytes);
+    return this.withTransferClient(undefined, (client) => this.readWith(client, remotePath, maxBytes));
+  }
+
+  /** Only call while holding transferLock. */
+  private async readWith(client: Client, remotePath: string, maxBytes: number): Promise<Buffer> {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let capped = false;
+    const sink = new Writable({
+      write: (chunk: Buffer, _enc, cb) => {
+        chunks.push(chunk);
+        total += chunk.length;
+        if (total >= maxBytes && !capped) {
+          capped = true;
+          this.transferClientDead = true; // aborting mid-download taints the client
+          sink.destroy();
+        }
+        cb();
+      },
     });
+    try {
+      await client.downloadTo(sink, remotePath);
+    } catch (err) {
+      if (!capped) throw err;
+    }
+    return Buffer.concat(chunks).subarray(0, maxBytes);
   }
 
   /** Quick-edit / external-editor saves: same atomic path as an upload. */
-  async putFile(localPath: string, remotePath: string): Promise<void> {
-    await this.atomicUpload(localPath, remotePath, () => {}, new AbortController().signal);
+  async putFile(localPath: string, remotePath: string, beforeSave?: BeforeSave): Promise<void> {
+    // The upload holds the transfer client, so the check reads through that one.
+    const check =
+      beforeSave &&
+      ((client: Client) =>
+        beforeSave({
+          readFile: (path, maxBytes) => this.readWith(client, path, maxBytes),
+          fetch: async (path, dest) => void (await client.downloadTo(dest, path)),
+        }));
+    await this.atomicUpload(localPath, remotePath, () => {}, new AbortController().signal, check);
   }
 
   private async atomicUpload(
@@ -244,6 +331,8 @@ export class FtpSession extends BaseSession {
     remotePath: string,
     onBytes: (bytes: number) => void,
     signal: AbortSignal,
+    /** Gets the transfer client held here. Transfers' own checks use the browse client, so neither can deadlock. */
+    beforeReplace?: (client: Client) => Promise<"absent" | void>,
   ): Promise<void> {
     const temp = uploadTempPath(remotePath);
     const state = { tempMayExist: false };
@@ -254,9 +343,14 @@ export class FtpSession extends BaseSession {
         state.tempMayExist = true;
         await client.uploadFrom(localPath, temp);
         client.trackProgress();
-        if (signal.aborted) throw canceled();
         if (mode) await client.sendIgnoringError(`SITE CHMOD ${mode} ${temp}`);
-        await this.replace(client, temp, remotePath);
+        // Last, so as little as possible can happen between the check and the rename.
+        const found = await beforeReplace?.(client);
+        if (signal.aborted) throw canceled();
+        // A check that stopped reading part-way leaves its client unusable; this reconnects then.
+        const live = await this.getTransferClient();
+        if (signal.aborted) throw canceled();
+        await this.replace(live, temp, remotePath, found === "absent");
         state.tempMayExist = false;
       });
     } catch (err) {
@@ -278,12 +372,19 @@ export class FtpSession extends BaseSession {
     return permissionsToOctal(existing?.permissions);
   }
 
-  /** RNFR/RNTO temp → target; servers that refuse to replace an existing file get a backup-and-swap. */
-  private async replace(client: Client, temp: string, target: string): Promise<void> {
+  /**
+   * RNFR/RNTO temp → target; servers that refuse to replace an existing file get a backup-and-swap, unless
+   * nothing was supposed to be there: then whatever is in the way is something nobody agreed to replace.
+   */
+  private async replace(client: Client, temp: string, target: string, expectAbsent: boolean): Promise<void> {
     try {
       await client.rename(temp, target);
       return;
     } catch (firstErr) {
+      if (expectAbsent) {
+        if (!(await this.probeRename(client, target)).exists) throw firstErr;
+        throw new TransferConflictError({ reason: "destination-unverified", source: null, destination: null });
+      }
       const backup = uploadBackupPath(target);
       try {
         await client.rename(target, backup);

@@ -37,6 +37,7 @@
             },
             "link_settings": {
               "libraries": [
+                "-framework Carbon",
                 "-framework Cocoa",
                 "-framework QuartzCore"
               ]

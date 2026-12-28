@@ -4,6 +4,9 @@
  * dialogs' open/closed state). Kept in their own module to avoid a circular
  * import between the two.
  */
+import { MENU_ACTIONS } from "@shared/menu-actions";
+import { getNativeOverlayCount } from "./native-overlay-store";
+
 export const NEW_CONNECTION_EVENT = "nexus:new-connection";
 export const NEW_FOLDER_EVENT = "nexus:new-folder";
 export const OPEN_PALETTE_EVENT = "nexus:open-palette";
@@ -21,12 +24,26 @@ export interface ConnectProfileEventDetail {
 
 /**
  * File › Split Right / Split Down (⌘D / ⇧⌘D). Handled by whichever
- * TerminalTabs is visible in the active session tab.
+ * TerminalTabs is visible in the active session tab, unless the keyboard is in
+ * a text field elsewhere, such as the editor.
  */
 export const SPLIT_TERMINAL_EVENT = "nexus:split-terminal";
 
 export interface SplitTerminalEventDetail {
   direction: "horizontal" | "vertical";
+}
+
+/**
+ * Sends the menu's split to the terminals. Both window kinds use it. Not while a dialog or the palette is open: the menu
+ * still works then, but a shell would start out of reach behind it.
+ */
+export function dispatchSplit(action: typeof MENU_ACTIONS.splitRight | typeof MENU_ACTIONS.splitDown): void {
+  if (getNativeOverlayCount() > 0) return;
+  window.dispatchEvent(
+    new CustomEvent<SplitTerminalEventDetail>(SPLIT_TERMINAL_EVENT, {
+      detail: { direction: action === MENU_ACTIONS.splitRight ? "horizontal" : "vertical" },
+    }),
+  );
 }
 
 /**

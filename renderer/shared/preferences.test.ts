@@ -29,7 +29,7 @@ describe("normalizePreferences", () => {
     const prefs = normalizePreferences({
       terminal: { fontSize: 16, cursorStyle: "bar", cursorBlink: "yes", fontFamily: "  JetBrains Mono  " },
       sessions: { sshOpensOn: "files", keepaliveSeconds: "15" },
-      remoteDesktop: { vncViewOnly: true },
+      remoteDesktop: { vncViewOnly: true, rdpResolution: "1920x1080" },
       unknownSection: { x: 1 },
     });
     expect(prefs.terminal).toMatchObject({
@@ -40,6 +40,8 @@ describe("normalizePreferences", () => {
     });
     expect(prefs.sessions).toMatchObject({ sshOpensOn: "files", keepaliveSeconds: 15 });
     expect(prefs.remoteDesktop.vncViewOnly).toBe(true);
+    expect(prefs.remoteDesktop.rdpResolution).toBe("1920x1080");
+    expect(normalizePreferences({ remoteDesktop: { rdpResolution: "7x7" } }).remoteDesktop.rdpResolution).toBe("fit");
     expect(prefs).not.toHaveProperty("unknownSection");
   });
 

@@ -1,5 +1,5 @@
 import * as React from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { Terminal } from "@xterm/xterm";
 import type { IDisposable } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -33,7 +33,8 @@ import { onTerminalData, onTerminalExit } from "./terminal-events";
 import { getPreferences, usePreferences } from "@renderer/lib/preferences";
 import { terminalFontStack, type AppPreferences } from "@shared/preferences";
 import { AckBatcher, TERMINAL_ACK_BATCH } from "@shared/flow-control";
-import { MENU_ACTIONS, MENU_ACTION_EVENT, type MenuActionEventDetail } from "@renderer/lib/menu-events";
+import { useStableCallback } from "@renderer/lib/use-stable-callback";
+import { registerPane, type PaneRegistration } from "@renderer/workspace/files/pane-registry";
 import { confirmLiveClose } from "@renderer/lib/session-prompts";
 import { RESET_TERMINAL_PROMPT } from "@renderer/lib/close-confirmation";
 import { shouldOpenLink } from "./terminal-links";
@@ -45,8 +46,6 @@ interface TerminalPaneProps {
   session: SessionInfo;
   paneId: string;
   isVisible: boolean;
-  /** The pane that last had focus in its tab: it takes ⌘F and shows its actions in the tab bar. */
-  isActivePane: boolean;
   /** Split panes get a compact header (who, Broadcast, close); a lone pane has none. */
   showHeader: boolean;
   /** The terminal tab bar's action slot, given to the active pane of each tab; null otherwise. */
@@ -60,6 +59,8 @@ interface TerminalPaneProps {
   onSplit: (direction: SplitDirection) => void;
   /** Reports whether this pane has a running shell, so closing its tab can ask first. */
   onLiveChange: (paneId: string, live: boolean) => void;
+  /** Set while the terminal is collapsed: brings it back. */
+  onExpand?: () => void;
 }
 
 function xtermOptions(t: AppPreferences["terminal"]) {
@@ -93,7 +94,6 @@ export function TerminalPane({
   session,
   paneId,
   isVisible,
-  isActivePane,
   showHeader,
   toolbarSlot,
   closeLabel,
@@ -102,8 +102,11 @@ export function TerminalPane({
   canSplitDown,
   onSplit,
   onLiveChange,
+  onExpand,
 }: TerminalPaneProps) {
   const containerRef = React.useRef<HTMLDivElement>(null);
+  const rootRef = React.useRef<HTMLDivElement>(null);
+  const registrationRef = React.useRef<PaneRegistration | null>(null);
   const termRef = React.useRef<Terminal | null>(null);
   const fitAddonRef = React.useRef<FitAddon | null>(null);
   const terminalIdRef = React.useRef<string | null>(null);
@@ -228,8 +231,17 @@ export function TerminalPane({
       registerTerminal(newTerminalId);
       setTerminalId(newTerminalId);
 
+      // The pane may have changed size while the shell was opening (a new split settles after mount),
+      // and the ResizeObserver skips panes that have no terminal yet.
+      fitAddon.fit();
+      if (term.cols !== cols || term.rows !== rows) {
+        void ipc.terminal.resize({ terminalId: newTerminalId, cols: term.cols, rows: term.rows }).catch(() => {});
+      }
+
       // Output: ack each chunk once xterm has parsed it, so main can pause a flooding shell (shared/flow-control.ts).
-      const acks = new AckBatcher(TERMINAL_ACK_BATCH, (bytes) => ipc.terminal.ack({ terminalId: newTerminalId, bytes }));
+      const acks = new AckBatcher(TERMINAL_ACK_BATCH, (bytes) =>
+        ipc.terminal.ack({ terminalId: newTerminalId, bytes }),
+      );
       acksRef.current = acks;
       offDataRef.current = onTerminalData(newTerminalId, (chunk) => {
         term.write(chunk, () => acks.add(chunk.length));
@@ -362,29 +374,43 @@ export function TerminalPane({
     }
   }, [isVisible]);
 
-  // Edit › Find… (⌘F): only the focused pane of the terminal that's on screen. When a session's
-  // file browser is showing instead, this pane isn't visible and the files view handles it.
-  React.useEffect(() => {
-    if (!isVisible || !isActivePane) return;
-    const handler = (e: Event) => {
-      if ((e as CustomEvent<MenuActionEventDetail>).detail.action === MENU_ACTIONS.find) openFind();
-    };
-    window.addEventListener(MENU_ACTION_EVENT, handler);
-    return () => window.removeEventListener(MENU_ACTION_EVENT, handler);
-  }, [isVisible, isActivePane]);
-
-  function openFind() {
+  // Edit › Find… (⌘F): files and terminals can be on screen together, so the pane registry picks one of them.
+  const openFind = useStableCallback(() => {
     if (!termRef.current) return;
     setFindSignal((n) => n + 1);
-  }
+  });
+  React.useEffect(() => {
+    const registration = registerPane(`terminal:${paneId}`, {
+      preferred: false,
+      supports: ["find"],
+      root: () => rootRef.current,
+      onAction: openFind,
+    });
+    registrationRef.current = registration;
+    return () => registration.unregister();
+  }, [paneId, openFind]);
 
   function closeFind() {
     setFindSignal(0);
     termRef.current?.focus();
   }
 
+  /**
+   * The actions on a collapsed terminal's bar still work, but nothing starts out of sight: the terminal comes back
+   * first. Synchronously, so it can take the focus straight after.
+   */
+  function expandFirst() {
+    if (onExpand) flushSync(onExpand);
+  }
+
+  /** After a dialog this pane opened. Does nothing if its tab was switched away meanwhile: hidden elements take no focus. */
+  function focusTerminal() {
+    termRef.current?.focus();
+  }
+
   function toggleRecording() {
     if (!recorderRef.current) {
+      expandFirst();
       recorderRef.current = new MacroRecorder();
       setIsRecording(true);
       termRef.current?.focus();
@@ -451,6 +477,7 @@ export function TerminalPane({
       leaveBroadcastGroup(terminalId);
       return;
     }
+    expandFirst();
     if (shouldWarnBeforeBroadcast() && getPreferences().sessions.warnBeforeMultiExec) {
       setConfirmBroadcast(true);
       return;
@@ -460,6 +487,7 @@ export function TerminalPane({
 
   /** Reset: a fresh shell in this pane. Asks first while one is running (Settings › Sessions). */
   async function requestReset() {
+    expandFirst();
     if (isLive && !(await confirmLiveClose(RESET_TERMINAL_PROMPT))) return;
     void initTerminal();
   }
@@ -496,6 +524,7 @@ export function TerminalPane({
         toggleRecording();
         break;
       case "snippets":
+        expandFirst();
         setShowSnippets(true);
         return;
       case "reset":
@@ -590,7 +619,10 @@ export function TerminalPane({
           size="small"
           iconOnly
           className="size-6"
-          onClick={() => setShowSnippets(true)}
+          onClick={() => {
+            expandFirst();
+            setShowSnippets(true);
+          }}
           aria-label="Run a snippet or macro"
           title="Run a snippet or macro"
         >
@@ -615,6 +647,8 @@ export function TerminalPane({
 
   return (
     <div
+      ref={rootRef}
+      onFocus={() => registrationRef.current?.noteFocus()}
       className={cn(
         "terminal-surface h-full flex flex-col",
         isBroadcastMember && "ring-2 ring-inset ring-support-yellow/70",
@@ -647,8 +681,9 @@ export function TerminalPane({
         </div>
       )}
 
-      <div className="flex-1 relative min-h-0" onContextMenu={(e) => void openContextMenu(e)}>
-        <div ref={containerRef} className="absolute inset-0 p-2" />
+      <div className="flex-1 relative min-h-0 [container:pane/size]" onContextMenu={(e) => void openContextMenu(e)}>
+        {/* isolate: xterm's layers have z-indexes that would otherwise take the clicks meant for the messages below. */}
+        <div ref={containerRef} className="absolute inset-0 isolate p-2" />
 
         {findSignal > 0 && search && <TerminalFindBar search={search} focusSignal={findSignal} onClose={closeFind} />}
 
@@ -661,23 +696,38 @@ export function TerminalPane({
         )}
 
         {isClosed && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center bg-[var(--bg)]/90">
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center bg-[var(--bg)]/90 short-pane:flex-row short-pane:gap-2 short-pane:px-2">
             {openError ? (
               <>
-                <Text color="secondary">Couldn't open a terminal</Text>
-                <Text variant="small" color="tertiary" className="max-w-md select-text break-words">
+                <Text color="secondary" className="short-pane:shrink-0 short-pane:text-xs">
+                  Couldn't open a terminal
+                </Text>
+                <Text
+                  variant="small"
+                  color="tertiary"
+                  className="max-w-md select-text break-words short-pane:min-w-0 short-pane:truncate"
+                  title={openError}
+                >
                   {openError}
                 </Text>
               </>
             ) : (
-              <Text color="secondary">Terminal closed{exitCode !== null ? ` (exit ${exitCode})` : ""}</Text>
+              <Text color="secondary" className="short-pane:min-w-0 short-pane:truncate short-pane:text-xs">
+                Terminal closed{exitCode !== null ? ` (exit ${exitCode})` : ""}
+              </Text>
             )}
-            <div className="flex gap-2">
-              <Button variant="filled" size="small" onClick={() => void initTerminal()}>
+            <div className="flex shrink-0 gap-2">
+              <Button variant="filled" size="small" className="short-pane:h-6" onClick={() => void initTerminal()}>
                 {openError ? "Retry" : "Reopen"}
               </Button>
               {closeLabel && (
-                <Button variant="transparent" size="small" onClick={onClose}>
+                // The pane's header has a close button too, so a short pane drops this one.
+                <Button
+                  variant="transparent"
+                  size="small"
+                  className={cn("short-pane:h-6", showHeader && "short-pane:hidden")}
+                  onClick={onClose}
+                >
                   {closeLabel}
                 </Button>
               )}
@@ -686,13 +736,19 @@ export function TerminalPane({
         )}
       </div>
 
-      <SnippetLibraryDialog open={showSnippets} onOpenChange={setShowSnippets} onRun={runSnippet} />
+      <SnippetLibraryDialog
+        open={showSnippets}
+        onOpenChange={setShowSnippets}
+        onRun={runSnippet}
+        onCloseFocus={focusTerminal}
+      />
 
       <Dialog
         open={unsavedMacro !== null}
         onOpenChange={(open) => !open && setUnsavedMacro(null)}
         title="Save macro"
         size="small"
+        onCloseFocus={focusTerminal}
       >
         <form
           className="flex flex-col gap-2 px-4 py-3"

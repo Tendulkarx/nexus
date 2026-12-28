@@ -14,7 +14,14 @@
 import * as React from "react";
 import { XIcon, LayoutGridIcon, SearchIcon, PlusIcon, SettingsIcon, SquareTerminalIcon, RadioIcon } from "lucide-react";
 import { cn } from "@renderer/lib/cn";
-import { AlertDialog, Button, TrafficLightInsetContext } from "@renderer/lib/ui";
+import {
+  AlertDialog,
+  Button,
+  ProtocolBadge,
+  ResizeHandle,
+  TrafficLightInsetContext,
+  focusRing,
+} from "@renderer/lib/ui";
 import {
   acknowledgeBroadcastWarning,
   shouldWarnBeforeBroadcast,
@@ -39,13 +46,12 @@ import { useStableCallback } from "@renderer/lib/use-stable-callback";
 import {
   NEW_CONNECTION_EVENT,
   OPEN_PALETTE_EVENT,
-  SPLIT_TERMINAL_EVENT,
+  dispatchSplit,
   MENU_ACTION_EVENT,
   MENU_ACTIONS,
   parseSelectTabAction,
   parseSidebarAction,
   type MenuActionEventDetail,
-  type SplitTerminalEventDetail,
 } from "@renderer/lib/menu-events";
 import { openLocalShell } from "@renderer/lib/local-shell";
 import {
@@ -82,12 +88,20 @@ import { SessionDot } from "./shell/session-dot";
 import { ThemeToggleButton } from "./shell/theme-toggle";
 import { buildSessionTabMenu, sessionTabCommandFor } from "./shell/session-tab-menu";
 import { setFilesSidebarSlot } from "@renderer/lib/files-sidebar-slot";
+import { setTransfersDockSlot } from "@renderer/lib/transfers-dock-slot";
+import { resetPanelSize, setPanelSize, usePanelSize } from "@renderer/lib/panel-sizes";
 import { parseToolTab, TOOL_INFO } from "@renderer/tools/tool-tabs";
 import { ToolView, TOOL_ICONS } from "@renderer/tools/tool-view";
 import { usePreferences } from "@renderer/lib/preferences";
 import { formatAccelerator } from "@shared/shortcuts";
 
 const SIDEBAR_VIEWS: readonly SidebarView[] = ["sessions", "files", "tunnels", "tools", "servers"];
+
+const TAB_LOOK = "h-7 shrink-0 rounded-medium border transition-colors";
+const TAB_ACTIVE = "bg-bg border-field text-primary";
+const TAB_INACTIVE = "border-transparent text-secondary hover:bg-control-subtle hover:text-primary";
+const STRIP_BUTTON =
+  "flex size-7 items-center justify-center shrink-0 rounded-medium text-secondary hover:bg-control-subtle hover:text-primary";
 
 /** dataTransfer type for a session tab being dragged, so drops from elsewhere (files) are ignored. */
 const TAB_DRAG_TYPE = "application/x-nexus-tab";
@@ -191,8 +205,9 @@ const SessionTab = React.memo(function SessionTab({ sessionId, active }: { sessi
       }}
       onContextMenu={(e) => void showTabMenu(e, sessionId)}
       className={cn(
-        "group relative flex items-center rounded-t-medium h-8 max-w-[220px] shrink-0 transition-colors",
-        active ? "bg-[var(--bg)] text-primary" : "text-secondary hover:bg-control-subtle hover:text-primary",
+        "group relative flex items-center max-w-[220px]",
+        TAB_LOOK,
+        active ? TAB_ACTIVE : TAB_INACTIVE,
         dropSide === "before" && "shadow-[inset_2px_0_0_var(--color-accent)]",
         dropSide === "after" && "shadow-[inset_-2px_0_0_var(--color-accent)]",
       )}
@@ -205,7 +220,7 @@ const SessionTab = React.memo(function SessionTab({ sessionId, active }: { sessi
         tabIndex={active ? 0 : -1}
         onClick={() => setActiveView(sessionId)}
         onKeyDown={(e) => onStripKeyDown(e, sessionId)}
-        className="flex min-w-0 items-center gap-2 h-full pl-3 pr-1 text-xs rounded-t-medium outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-accent"
+        className="flex min-w-0 items-center gap-2 h-full pl-2.5 pr-1 text-xs rounded-medium outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-focus"
       >
         {ToolIcon ? (
           <ToolIcon className="size-3.5 shrink-0" aria-hidden="true" />
@@ -213,7 +228,7 @@ const SessionTab = React.memo(function SessionTab({ sessionId, active }: { sessi
           <SessionDot sessionId={sessionId} className="size-1.5" />
         )}
         <span className="truncate">{label}</span>
-        {session && <span className="font-mono text-[10px] uppercase text-tertiary">{session.protocol}</span>}
+        {session && <ProtocolBadge protocol={session.protocol} size="small" hideIcon />}
       </button>
       <button
         type="button"
@@ -221,7 +236,7 @@ const SessionTab = React.memo(function SessionTab({ sessionId, active }: { sessi
         aria-label={`Close ${label}`}
         title={`Close ${label}`}
         onClick={() => void closeTabs([sessionId])}
-        className="mr-1.5 flex size-4 shrink-0 items-center justify-center rounded opacity-0 outline-none transition-opacity hover:bg-control group-hover:opacity-70 hover:!opacity-100 focus-visible:opacity-100 focus-visible:ring-1 focus-visible:ring-accent"
+        className="mr-1.5 flex size-4 shrink-0 items-center justify-center rounded opacity-0 outline-none transition-opacity hover:bg-control group-hover:opacity-70 hover:!opacity-100 focus-visible:opacity-100 focus-visible:ring-1 focus-visible:ring-focus"
       >
         <XIcon className="size-3" />
       </button>
@@ -238,7 +253,7 @@ const TabContent = React.memo(function TabContent({ tabId }: { tabId: string }) 
   const active = useIsActiveSession(tabId);
   const toolId = parseToolTab(tabId);
   return (
-    <div className={cn("absolute inset-0", !active && "hidden")}>
+    <div className={cn("absolute inset-0", toolId && "panel", !active && "hidden")}>
       {toolId ? <ToolView id={toolId} isVisible={active} /> : <WorkspaceView sessionId={tabId} canPopOut />}
     </div>
   );
@@ -320,9 +335,28 @@ export function AppShell() {
   const newSessionShortcut = usePreferences((p) => p.shortcuts.newSession);
   const order = useOpenSessionOrder();
   const active = useActiveView();
+
+  // Keep the active tab in view when it changes, and when the window or sidebar makes the strip narrower.
+  const tabStripRef = React.useRef<HTMLDivElement>(null);
+  React.useEffect(() => {
+    const strip = tabStripRef.current;
+    if (!strip) return;
+    const reveal = () =>
+      strip
+        .querySelector('[role="tab"][aria-selected="true"]')
+        ?.closest('[role="tablist"] > *')
+        ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    reveal();
+    const observer = new ResizeObserver(reveal);
+    observer.observe(strip);
+    return () => observer.disconnect();
+  }, [active]);
   useTransferListingRefresh();
   const [sidebarView, setSidebarView] = usePersistedState<SidebarView>("shell:sidebar-view", "sessions");
   const [sidebarCollapsed, setSidebarCollapsed] = usePersistedState("shell:sidebar-collapsed", false);
+  // The file browser and the server forms need more room than the lists.
+  const sidebarSize = sidebarView === "files" || sidebarView === "servers" ? "sidebarWide" : "sidebar";
+  const sidebarWidth = usePanelSize(sidebarSize);
 
   function showSidebar(view: SidebarView) {
     setSidebarView(view);
@@ -361,11 +395,7 @@ export function AppShell() {
         break;
       case MENU_ACTIONS.splitRight:
       case MENU_ACTIONS.splitDown:
-        window.dispatchEvent(
-          new CustomEvent<SplitTerminalEventDetail>(SPLIT_TERMINAL_EVENT, {
-            detail: { direction: action === MENU_ACTIONS.splitRight ? "horizontal" : "vertical" },
-          }),
-        );
+        dispatchSplit(action);
         break;
       case MENU_ACTIONS.closeTab:
         if (current !== CONNECTIONS_TAB) void closeTabs([current]);
@@ -409,9 +439,9 @@ export function AppShell() {
   );
 
   return (
-    <div className="h-full flex flex-col">
+    <div className="h-full flex flex-col bg-shell" data-vibrant-sidebar="">
       {/* Title bar. pl-20 clears the inset macOS traffic lights (trafficLightPosition x:16 in main/index.ts). */}
-      <header className="drag-region flex items-center gap-3 pl-20 pr-2 py-1.5 bg-chrome border-b border-separator shrink-0">
+      <header className="drag-region flex items-center gap-3 pl-20 pr-2 py-1.5 shrink-0">
         <button
           type="button"
           onClick={() => window.dispatchEvent(new CustomEvent(OPEN_PALETTE_EVENT))}
@@ -450,92 +480,109 @@ export function AppShell() {
       </header>
 
       <TrafficLightInsetContext.Provider value={false}>
-        <div className="flex-1 min-h-0 flex">
+        <div className="flex-1 min-h-0 flex pr-1.5">
           <IconRail view={sidebarView} collapsed={sidebarCollapsed} onSelect={selectSidebarView} />
 
-          {/* Hidden rather than unmounted when collapsed: the Files view's slot hosts each
-              file session's browser (portalled from WorkspaceView), which would otherwise
-              lose its folder every time the sidebar closes. */}
-          <aside
-            aria-label={SIDEBAR_VIEW_LABEL[sidebarView]}
-            className={cn(
-              "shrink-0 flex flex-col min-h-0 bg-chrome border-r border-separator",
-              sidebarView === "files" || sidebarView === "servers" ? "w-80" : "w-64",
-              sidebarCollapsed && "hidden",
-            )}
-          >
-            <h2 className="px-3 pt-3 pb-2 text-[11px] font-semibold uppercase tracking-wide text-secondary">
-              {SIDEBAR_VIEW_LABEL[sidebarView]}
-            </h2>
-            {sidebarView !== "files" && (
-              <div className="flex-1 min-h-0 overflow-y-auto">
-                <SidebarContent view={sidebarView} />
-              </div>
-            )}
-            <div className={cn("flex-1 min-h-0 flex flex-col", sidebarView !== "files" && "hidden")}>
-              <FilesSidebar />
-              <div ref={setFilesSidebarSlot} className="flex-1 min-h-0" />
-            </div>
-          </aside>
-
-          <main className="flex-1 min-w-0 flex flex-col">
-            <div className="flex items-end gap-0.5 px-2 pt-1 bg-chrome border-b border-separator overflow-x-auto shrink-0">
-              <div role="tablist" aria-label="Open sessions" className="flex items-end gap-0.5 min-w-0">
-                <button
-                  type="button"
-                  role="tab"
-                  data-strip-tab={CONNECTIONS_TAB}
-                  aria-selected={active === CONNECTIONS_TAB}
-                  tabIndex={active === CONNECTIONS_TAB ? 0 : -1}
-                  onClick={() => setActiveView(CONNECTIONS_TAB)}
-                  onKeyDown={(e) => onStripKeyDown(e, CONNECTIONS_TAB)}
-                  className={cn(
-                    "flex items-center gap-1.5 rounded-t-medium px-3 h-8 text-xs font-medium shrink-0 transition-colors outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-accent",
-                    active === CONNECTIONS_TAB
-                      ? "bg-[var(--bg)] text-primary"
-                      : "text-secondary hover:bg-control-subtle hover:text-primary",
-                  )}
-                >
-                  <LayoutGridIcon className="size-3.5" aria-hidden="true" />
-                  Connections
-                </button>
-                {order.map((sessionId) => (
-                  <SessionTab key={getTabKey(sessionId)} sessionId={sessionId} active={active === sessionId} />
-                ))}
-              </div>
-              <button
-                type="button"
-                aria-label="New local shell"
-                title={`New local shell (${formatAccelerator(newLocalShellShortcut)})`}
-                onClick={() => void openLocalShell()}
-                className="flex size-8 items-center justify-center shrink-0 text-secondary hover:text-primary"
+          {/* Everything right of the rail: sidebar and tabs, then the transfers dock, then the status bar. */}
+          <div className="flex-1 min-w-0 flex flex-col">
+            {/* Taller while the session shows files, and again with a terminal under them; WorkspaceView marks that. */}
+            <div className="flex-1 min-h-64 has-data-[columns=alone]:min-h-80.5 has-data-[columns=stacked]:min-h-92 flex">
+              {/* Hidden rather than unmounted when collapsed: the Files view's slot hosts each
+                  file session's browser (portalled from WorkspaceView), which would otherwise
+                  lose its folder every time the sidebar closes. */}
+              <aside
+                aria-label={SIDEBAR_VIEW_LABEL[sidebarView]}
+                data-focus-outline=""
+                className={cn("panel min-w-48 flex flex-col min-h-0", sidebarCollapsed && "hidden")}
+                style={{ flex: `0 0 min(${sidebarWidth}px, 45%)` }}
               >
-                <SquareTerminalIcon className="size-3.5" />
-              </button>
-              <button
-                type="button"
-                aria-label="New session"
-                title={newSessionShortcut ? `New session (${formatAccelerator(newSessionShortcut)})` : "New session"}
-                onClick={openNewConnection}
-                className="flex size-8 items-center justify-center shrink-0 text-secondary hover:text-primary"
-              >
-                <PlusIcon className="size-3.5" />
-              </button>
-            </div>
+                <h2 className="flex h-8 shrink-0 items-center px-3 text-xs font-semibold text-secondary">
+                  {SIDEBAR_VIEW_LABEL[sidebarView]}
+                </h2>
+                {sidebarView !== "files" && (
+                  <div className="flex-1 min-h-0 overflow-y-auto">
+                    <SidebarContent view={sidebarView} />
+                  </div>
+                )}
+                <div className={cn("flex-1 min-h-0 flex flex-col", sidebarView !== "files" && "hidden")}>
+                  <FilesSidebar />
+                  <div ref={setFilesSidebarSlot} className="flex-1 min-h-0" />
+                </div>
+              </aside>
+              {!sidebarCollapsed && (
+                <ResizeHandle
+                  between="column"
+                  label="Resize sidebar"
+                  sizes="before"
+                  value={sidebarWidth}
+                  onResize={(px) => setPanelSize(sidebarSize, Math.min(480, Math.max(192, px)))}
+                  onReset={() => resetPanelSize(sidebarSize)}
+                />
+              )}
 
-            <div className="flex-1 min-h-0 relative">
-              <div className={cn("absolute inset-0", active !== CONNECTIONS_TAB && "hidden")}>
-                <ConnectionManagerView />
-              </div>
-              {order.map((tabId) => (
-                <TabContent key={getTabKey(tabId)} tabId={tabId} />
-              ))}
+              <main className="flex-1 min-w-0 flex flex-col">
+                <div ref={tabStripRef} className="flex items-center gap-1 pb-1 overflow-x-auto shrink-0">
+                  <div role="tablist" aria-label="Open sessions" className="flex items-center gap-1 min-w-0">
+                    <button
+                      type="button"
+                      role="tab"
+                      data-strip-tab={CONNECTIONS_TAB}
+                      aria-selected={active === CONNECTIONS_TAB}
+                      tabIndex={active === CONNECTIONS_TAB ? 0 : -1}
+                      onClick={() => setActiveView(CONNECTIONS_TAB)}
+                      onKeyDown={(e) => onStripKeyDown(e, CONNECTIONS_TAB)}
+                      className={cn(
+                        "flex items-center gap-1.5 px-2.5 text-xs font-medium",
+                        TAB_LOOK,
+                        "outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-focus",
+                        active === CONNECTIONS_TAB ? TAB_ACTIVE : TAB_INACTIVE,
+                      )}
+                    >
+                      <LayoutGridIcon className="size-3.5" aria-hidden="true" />
+                      Connections
+                    </button>
+                    {order.map((sessionId) => (
+                      <SessionTab key={getTabKey(sessionId)} sessionId={sessionId} active={active === sessionId} />
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="New local shell"
+                    title={`New local shell (${formatAccelerator(newLocalShellShortcut)})`}
+                    onClick={() => void openLocalShell()}
+                    className={cn(STRIP_BUTTON, focusRing)}
+                  >
+                    <SquareTerminalIcon className="size-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="New session"
+                    title={
+                      newSessionShortcut ? `New session (${formatAccelerator(newSessionShortcut)})` : "New session"
+                    }
+                    onClick={openNewConnection}
+                    className={cn(STRIP_BUTTON, focusRing)}
+                  >
+                    <PlusIcon className="size-3.5" />
+                  </button>
+                </div>
+
+                <div className="flex-1 min-h-0 relative">
+                  <div className={cn("panel absolute inset-0", active !== CONNECTIONS_TAB && "hidden")}>
+                    <ConnectionManagerView />
+                  </div>
+                  {order.map((tabId) => (
+                    <TabContent key={getTabKey(tabId)} tabId={tabId} />
+                  ))}
+                </div>
+              </main>
             </div>
-          </main>
+            <div ref={setTransfersDockSlot} className="contents" />
+            <StatusBar />
+          </div>
         </div>
       </TrafficLightInsetContext.Provider>
 
-      <StatusBar />
       <CommandPalette />
       <SessionPromptsHost />
     </div>

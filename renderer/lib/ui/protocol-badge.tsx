@@ -88,15 +88,14 @@ interface ProtocolBadgeProps extends Omit<React.HTMLAttributes<HTMLSpanElement>,
   hideIcon?: boolean;
 }
 
-/** Icon + short label ("SSH", "VNC") on the protocol's tint. */
+/** Icon + short label ("SSH", "VNC"), outlined in the protocol's colour. */
 export function ProtocolBadge({ protocol, size = "default", hideIcon, className, ...props }: ProtocolBadgeProps) {
   const info = protocol === "local" ? { label: "Local", color: "secondary" as const } : protocolInfo(protocol);
   return (
     <span
       className={cn(
-        "inline-flex shrink-0 items-center gap-1 rounded-full font-medium whitespace-nowrap",
-        size === "small" ? "px-1.5 py-0.5 text-[10px] leading-3" : "px-2 py-0.5 text-xs",
-        PROTOCOL_TINT[info.color],
+        "inline-flex shrink-0 items-center gap-1 rounded-[5px] border border-current/45 font-medium whitespace-nowrap",
+        size === "small" ? "px-1 py-px text-[10px] leading-3" : "px-2 py-0.5 text-xs",
         PROTOCOL_TEXT[info.color],
         className,
       )}

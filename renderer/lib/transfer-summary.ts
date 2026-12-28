@@ -34,18 +34,6 @@ export function summariseTransfers(
   return count === 0 ? NO_TRANSFERS : { count, transferred, total };
 }
 
-export function addSummaries(summaries: Iterable<TransferSummary>): TransferSummary {
-  let count = 0;
-  let transferred = 0;
-  let total = 0;
-  for (const s of summaries) {
-    count += s.count;
-    transferred += s.transferred;
-    total += s.total;
-  }
-  return count === 0 ? NO_TRANSFERS : { count, transferred, total };
-}
-
 /** Whole percent done, or null while no size is known. */
 export function transferPercent(s: TransferSummary): number | null {
   if (s.total <= 0) return null;

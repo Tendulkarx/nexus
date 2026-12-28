@@ -115,8 +115,21 @@ web-side `renderer/` — both must pass), `npm run lint`, and `npm run test` aft
     aside as `<name>.corrupt-<stamp>.json` instead of overwriting it; connection sync refuses to run from a
     recovered store. Quit flushes stores (`flushAllDataStores`) within a 3 s cleanup budget (`main/quit-flow.ts`).
   - Transfers: `TransferManager` queues per session (3 for SFTP, 1 for FTP; `transfer:active` when one starts).
+    A transfer that stops unfinished is parked, not forgotten: `transfer:retry` runs it again on any session to the same
+    server (`shared/transfer-origin.ts`), from the start, since nothing here resumes part-way. Every attempt records what
+    both ends looked like (`transfer-checks.ts`); a retry compares before copying and again right before the replace
+    (`beforeReplace` in the sessions) and stops as `conflict` when they differ or can't be told. Never skip that check.
+    First attempts get the same pre-replace check, and an unknown destination stops them too; `stat` returns null only for proven absence (FTP: a 550 that says so in words, via `provesAbsence`, plus an RNFR probe; never a listing or a vague 550).
+    Folder transfers queue every file as "nothing there" unless `replaceExisting`, and then with the stamp seen when queued.
+    Uploads also carry their source's stamp from queueing (`expectedSource`), compared at both points (`checkSource`).
+    `transfer-journal.ts` keeps unfinished ones in `transfers.json` (paths, stamps, server; no secrets) and they come back
+    `paused`. A closing session pauses its transfers (`pauseForSession`). Limits per protocol: `docs/transfers.md`.
     SFTP transfers run on their own channel (`sessions/sftp-transfer.ts`) and cancel by closing it, never by
     throwing from ssh2's `step`. Downloads go to `<dest>.nexus-part` and uploads to a hidden temp name, then rename.
+  - Folder sync (`sync-manager.ts`, dialog logic in `workspace/files/sync-review.ts`): plan entries carry both sides'
+    stamps, and `assertReviewed()` compares them right before each copy (via `reviewed` in `startTracked`) or delete.
+    An FTP listing never proves absence, so `delete-local` is refused over FTP, in the plan and in `sync:execute`.
+    Conflicts run only with a `resolution`; `sync:execute` gets the whole plan and reports every failed and skipped entry.
   - Server-supplied names in sync and folder transfers go through `path-containment.ts`.
   - Terminal output uses ack-based flow control (`shared/flow-control.ts`) and goes only to the owning window.
 - Sign-in: `sessions/ssh-auth.ts` (`configureAuth`) is the one place SSH, jump hosts and mosh set up auth:
@@ -144,6 +157,14 @@ this addon — only connecting to an `rdp` profile touches it. See `native/nexus
 for build prerequisites (`freerdp`/`pkg-config`) and current status: RDP is build- and connect-verified
 against xrdp and Windows. VNC is not in the addon (its only C library, libvncclient, is GPL) — read the
 README's "Dependency licensing" section before adding any display dependency.
+
+RDP resolution: the choice (`renderer/shared/display-resolution.ts`; default in `preferences.remoteDesktop.rdpResolution`,
+per session via `display:setResolution`) is owned by `DisplaySession`, which sends the add-on a desktop size with every
+bounds update. What the server really did comes back as `display:desktop`, and a size it didn't apply is shown in the
+pane; keep it that way, never assume a request worked. Reconnect is `display:connect` with `restart`, and callbacks and
+trust answers from an earlier attempt are dropped (`generation`). The add-on's size, pointer and key logic is in pure C++
+headers tested by `native/nexus-display-host/test/` through `main/services/native-logic.test.ts`. After changing the
+add-on's JS interface, run `npm run build:native`: an old `.node` file rejects the new calls.
 
 ### VNC (noVNC)
 
@@ -175,6 +196,10 @@ so a new protocol fails type-checking until it's accepted there.
   keep it that way for any new server. Writes are off unless `allowWrites`. `servers.integration.test.ts`
   exercises each server over real sockets. Import `ssh2` as a default import where you need `Server` —
   Node can't detect it as a named CommonJS export, and the app then fails at startup (tests don't catch it).
+- Transfers tab (tool id `transfers`, `workspace/transfer-queue/transfers-view.tsx`): every session's transfers by server
+  (`lib/transfer-overview.ts`, tested). It and the per-session panel share `transfer-rows.tsx`. Main announces every
+  transfer to every window, and `transfer:list` fills in a window that opens later. Retry through `retryTransfers()` in
+  `lib/transfer-recovery.ts`, which finds or reconnects a session first.
 - Tools (`renderer/tools/`) open as tabs in the same open-tabs store as sessions, under ids like
   `tool:port-scanner` (`tool-tabs.ts` — `parseToolTab()` tells them apart; anything that treats every tab
   as a session must check it first). Port and network scans run in `main/services/tools/scan-service.ts`,
@@ -192,15 +217,49 @@ so a new protocol fails type-checking until it's accepted there.
   since. Over SSH, `remoteInstallCommand()` writes to a temp file and installs only if the byte count matches —
   `crontab -` would otherwise install a cut-off file when a connection drops mid-save. Tests never touch a real
   crontab (a `CronRunner` fake, and a stand-in `crontab` script on PATH).
-- File sessions are terminal-first: `WorkspaceView` switches the tab between `TerminalTabs` and
-  `DualPaneView` (SSH profiles open on Terminal, SFTP/FTP on Files; both stay mounted once shown). The
+- Session layout: `WorkspaceView` shows local files, server files and the editor side by side with the terminal below;
+  the header buttons turn each on or off. `workspace/panel-layout.ts` (pure, tested) decides which are shown and how many columns fit. Panels
+  are only hidden with CSS, never moved to another parent or unmounted, so shells and drafts survive. SSH profiles open on
+  Terminal (`sshOpensOn`), SFTP/FTP on both file panes; nothing starts a shell the user didn't ask for, and a collapsed
+  terminal keeps running. Menu actions such as ⌘F go to one pane through `files/pane-registry.ts`, terminals included.
+  Panel look: `.panel` in `styles.css` (in `@layer components`, so utilities win); handles: `lib/ui/resize-handle.tsx`;
+  remembered sizes: `lib/panel-sizes.ts` (localStorage; only sizes the user dragged, each write merging one key over what
+  other windows saved; panels never dragged get a share of the window). The per-session Transfers panel is portalled into the shell's dock
+  (`lib/transfers-dock-slot.ts`), right of the icon rail and under the sidebar; popouts render it inline. Keep the
+  minimum heights: 900×520 (main) and 640×420 (popout) must not overlap and must show 4 file rows with the terminal and
+  Transfers open (`data-columns` on the session root tells `AppShell` what the main row needs). The editor takes focus
+  only when the user opens a file or shows it, never because a resize made room (`shownByUser`). Toasts stay clear of the
+  terminal bar (`lib/toast-clearance.ts`); in short windows they are compact and sit below it. One shows at a time, with a count of the
+  rest, and none while a dialog is open: errors and warnings raised then show inside it (`lib/toast-center.ts`, tested).
+  So every new modal needs `useNativeOverlay` and `<ToastNotices />`, as in `lib/ui/dialog.tsx`; import `toast` only from
+  `lib/ui/toast.tsx`, never from Sonner.
+  While one is showing in the corner, Transfers ends beside it (`toast-aside` in `styles.css`) so its buttons are never covered.
+  Short layouts use the `short-window` and `short-pane` variants in `styles.css`: shorten text there, never drop a warning
+  (`disconnected-notice.ts` keeps the full wording for screen readers and the tooltip). The RDP card has square bottom corners because
+  a native view can't be clipped. The
   Files sidebar is a portal target (`lib/files-sidebar-slot.ts`): each file session's `WorkspaceView`
   portals a `RemoteFilesPanel` into it, so sidebar transfers use that workspace's `useTransfers` queue.
   The shell's `<aside>` is hidden, never unmounted, when collapsed so those portals keep their state. Port
   forwards live in the Tunnels sidebar; only a popped-out session window keeps the in-tab forwards panel.
+- In-app editor (`workspace/editor/`, limits in `docs/remote-editing.md`): a third view of a file session's tab, one
+  document per file. `document-store.ts` (tested; instance in `lib/editor-documents.ts`) owns every buffer, in memory
+  only, so they survive disconnects and move to the new session id on reconnect. Anything that drops documents must ask
+  first with `confirmDiscard()`, which no preference turns off; `beforeunload` plus main's `will-prevent-unload` and
+  quit prompt cover windows. A reconnect moves documents only to the same server and account (`documentsOnReconnect`),
+  else it is refused while any is dirty. A same-server session without SFTP keeps them in the Editor panel (`workspace/panel-layout.ts`). Saves send the version they started from: main (`remote-version.ts`) re-reads
+  the file and compares content hashes, never size/mtime, before uploading and again in `putFile`'s `beforeSave`, right
+  before the replace, and returns a conflict instead. That check must read through the `RemoteReader` it's given: FTP's
+  own `readFile`/`download` would deadlock there. External-editor saves use the
+  same check with native dialogs (`edit-prompts.ts`). SFTP saves and uploads are staged or refused (`StagedReplaceError`),
+  never written in place. Quit holds in-app editing first (`unsavedDocuments.hold()`, `edit:hold`; `DocumentStore.accepts()` gates every
+  change) and only held windows skip their unload question. `editManager.beginQuit()` refuses if an external copy changed since the
+  question (`confirmLoss` asks again); copies are deleted only in `will-quit`, by `finishQuit()`, which keeps any saved since. `edit-manager.test.ts` uses a stand-in file watcher: `fs.watch` fails in a sandbox.
 - Terminal split panes: each `TerminalTabs` tab holds a `TabLayout` (`workspace/terminal/terminal-layout.ts`,
   pure + tested): a row or column of up to 4 panes, one direction per tab. File › Split Right/Down (⌘D/⇧⌘D)
-  arrive as `SPLIT_TERMINAL_EVENT` and only the visible TerminalTabs of the active session tab acts on it.
+  go through `dispatchSplit` (both window types) as `SPLIT_TERMINAL_EVENT`; only the visible TerminalTabs of the active
+  session tab acts on it, and not while the user is typing in the editor or a field. Actions that type into or record a
+  collapsed terminal expand it first. `dispatchSplit` does nothing while a dialog or the palette is open, and dialogs a
+  terminal opens hand focus back to it through `onCloseFocus`.
 - Terminal shell hook: `terminalService.open()` types `shell-integration.ts`'s one-line OSC 7 hook into each new
   SSH shell and holds the terminal's output until the hook prints its marker; `stripInjectedEcho()` then drops the
   echoed hook (tty echo plus line-editor echo) so the user only sees their banner and a fresh prompt. Shells that
@@ -251,7 +310,7 @@ so a new protocol fails type-checking until it's accepted there.
   (spawn-helper stays executable). Run it with `--user-data-dir=<scratch>` so it doesn't touch real data.
   `build.publish` points at Tendulkarx/nexus; auto-update also needs a signed app (the repo is public, so the updater can read its releases).
 - Terminals are always dark: `.terminal-surface` in `styles.css` re-seeds the theme variables for that
-  subtree, and `workspace/terminal/terminal-theme.ts` holds the matching ob_dark xterm palette (its
+  subtree, and `workspace/terminal/terminal-theme.ts` holds the matching xterm palette, ob_dark colours on charcoal (its
   ANSI white is red-orange on purpose; keep `drawBoldTextInBrightColors: false`).
 - `renderer/workspace/` — the main-window UI: dual-pane file browser (`files/`), SSH terminal (`terminal/`,
   built on `@xterm/xterm`), transfer queue (`transfer-queue/`), and the remote-desktop viewer

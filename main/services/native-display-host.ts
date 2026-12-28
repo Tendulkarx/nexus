@@ -26,10 +26,21 @@ import { app } from "electron";
 
 import { logger } from "../logger.js";
 
+import type { DesktopProblem, DesktopSize } from "@shared/display-resolution";
 import type { DisplayBounds, DisplaySessionState, Protocol } from "@shared/ipc-contract";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
+
+/** What the server is showing, and what became of the size it was asked for. */
+export interface NativeDesktopReport {
+  width: number;
+  height: number;
+  outcome: "applied" | DesktopProblem;
+  requestedWidth: number;
+  requestedHeight: number;
+  requestedScalePercent: number;
+}
 
 export interface NativeDisplayConnectOptions {
   sessionId: string;
@@ -41,15 +52,19 @@ export interface NativeDisplayConnectOptions {
   /** Native window handle buffer from BrowserWindow.getNativeWindowHandle(). */
   nativeWindowHandle: Buffer;
   bounds: DisplayBounds;
+  /** Remote desktop size to connect with. The view scales whatever the server shows to fit `bounds`. */
+  desktop: DesktopSize;
   onStatus: (state: DisplaySessionState, message?: string) => void;
   /**
    * Called when the RDP backend needs a trust decision for the server's TLS
    * certificate (first connection, or a changed fingerprint) — see
    * rdp_backend.mm's NexusVerifyCertificateEx. The native connect handshake
    * blocks on its own background thread until resolveCertificateTrust() is
-   * called for this sessionId (or the session is destroyed).
+   * called for this sessionId with the same promptId (or the session is destroyed).
    */
-  onCertificateVerify: (fingerprint: string) => void;
+  onCertificateVerify: (fingerprint: string, promptId: number) => void;
+  /** Called once per requested size (the connect one included), and when the server changes size by itself. */
+  onDesktop: (report: NativeDesktopReport) => void;
 }
 
 interface NativeAddon {
@@ -63,18 +78,23 @@ interface NativeAddon {
     secret: string | null;
     nativeWindowHandle: Buffer;
     bounds: DisplayBounds;
+    desktop: DesktopSize;
     onStatus: (state: string, message?: string) => void;
-    onCertificateVerify: (fingerprint: string) => void;
+    onCertificateVerify: (fingerprint: string, promptId: number) => void;
+    onDesktop: (report: NativeDesktopReport) => void;
   }): boolean;
   /** Moves the live view into another window's content view; false if the session has no view. */
-  attachSession(sessionId: string, nativeWindowHandle: Buffer, bounds: DisplayBounds): boolean;
-  /** Removes the view from its window, keeping the connection. */
-  detachSession(sessionId: string): void;
-  resizeSession(sessionId: string, bounds: DisplayBounds): void;
-  setSessionVisible(sessionId: string, visible: boolean): void;
+  attachSession(sessionId: string, nativeWindowHandle: Buffer, bounds: DisplayBounds, desktop: DesktopSize): boolean;
+  /** Removes the view from its window, keeping the connection. True if the view had the keyboard. */
+  detachSession(sessionId: string): boolean;
+  resizeSession(sessionId: string, bounds: DisplayBounds, desktop: DesktopSize): void;
+  /** `focus` gives a shown view the keyboard. True if a hidden view had it. */
+  setSessionVisible(sessionId: string, visible: boolean, focus: boolean): boolean;
   sendCtrlAltDel(sessionId: string): void;
-  destroySession(sessionId: string): void;
-  resolveCertificateTrust(sessionId: string, trusted: boolean): void;
+  /** True if the view had the keyboard. */
+  destroySession(sessionId: string): boolean;
+  /** False, with nothing changed, if that prompt isn't the one waiting. */
+  resolveCertificateTrust(sessionId: string, promptId: number, trusted: boolean): boolean;
 }
 
 let addon: NativeAddon | null = null;
@@ -85,7 +105,15 @@ function resolveAddonPath(): string {
   // `asarUnpack` entry this feature adds to package.json's "build" config);
   // dev builds load straight from the repo's native/ directory.
   return app.isPackaged
-    ? path.join(process.resourcesPath, "app.asar.unpacked", "native", "nexus-display-host", "build", "Release", "nexus_display_host.node")
+    ? path.join(
+        process.resourcesPath,
+        "app.asar.unpacked",
+        "native",
+        "nexus-display-host",
+        "build",
+        "Release",
+        "nexus_display_host.node",
+      )
     : path.join(__dirname, "..", "..", "native", "nexus-display-host", "build", "Release", "nexus_display_host.node");
 }
 
@@ -138,39 +166,42 @@ export const nativeDisplayHost = {
       secret: options.secret,
       nativeWindowHandle: options.nativeWindowHandle,
       bounds: options.bounds,
+      desktop: options.desktop,
       onStatus: (state, message) => options.onStatus(state as DisplaySessionState, message),
       onCertificateVerify: options.onCertificateVerify,
+      onDesktop: options.onDesktop,
     });
   },
 
-  attach(sessionId: string, nativeWindowHandle: Buffer, bounds: DisplayBounds): boolean {
-    return withAddon(false, (native) => native.attachSession(sessionId, nativeWindowHandle, bounds));
+  attach(sessionId: string, nativeWindowHandle: Buffer, bounds: DisplayBounds, desktop: DesktopSize): boolean {
+    return withAddon(false, (native) => native.attachSession(sessionId, nativeWindowHandle, bounds, desktop));
   },
 
-  detach(sessionId: string): void {
-    withAddon(undefined, (native) => native.detachSession(sessionId));
+  /** This, a hiding setVisible and destroy return true if the view had the keyboard, for the caller to pass on. */
+  detach(sessionId: string): boolean {
+    return withAddon(false, (native) => native.detachSession(sessionId));
   },
 
-  resize(sessionId: string, bounds: DisplayBounds): void {
-    withAddon(undefined, (native) => native.resizeSession(sessionId, bounds));
+  resize(sessionId: string, bounds: DisplayBounds, desktop: DesktopSize): void {
+    withAddon(undefined, (native) => native.resizeSession(sessionId, bounds, desktop));
   },
 
-  setVisible(sessionId: string, visible: boolean): void {
-    withAddon(undefined, (native) => native.setSessionVisible(sessionId, visible));
+  setVisible(sessionId: string, visible: boolean, focus: boolean): boolean {
+    return withAddon(false, (native) => native.setSessionVisible(sessionId, visible, focus));
   },
 
   sendCtrlAltDel(sessionId: string): void {
     withAddon(undefined, (native) => native.sendCtrlAltDel(sessionId));
   },
 
-  /** Answers a pending onCertificateVerify prompt, waking the backend thread blocked inside the native connect handshake. */
-  resolveCertificateTrust(sessionId: string, trusted: boolean): void {
-    withAddon(undefined, (native) => native.resolveCertificateTrust(sessionId, trusted));
+  /** Answers the onCertificateVerify prompt with this id (any other is left alone and gives false), waking the backend thread blocked inside the native connect handshake. */
+  resolveCertificateTrust(sessionId: string, promptId: number, trusted: boolean): boolean {
+    return withAddon(false, (native) => native.resolveCertificateTrust(sessionId, promptId, trusted));
   },
 
   /** Stops the RDP connection (without waiting for it) and removes the view. */
-  destroy(sessionId: string): void {
-    withAddon(undefined, (native) => native.destroySession(sessionId));
+  destroy(sessionId: string): boolean {
+    return withAddon(false, (native) => native.destroySession(sessionId));
   },
 
   get isAvailable(): boolean {

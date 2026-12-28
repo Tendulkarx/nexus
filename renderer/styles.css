@@ -5,89 +5,101 @@
 @source not "./preload.ts";
 
 /*
- * Nexus — modern cool indigo/blue theme. Colors derive from these seeds; the
+ * Nexus — charcoal panels inset in a slightly lighter window, one restrained blue. Colors derive from these seeds; the
  * ramps below (`@theme`) recompute every semantic token Tailwind generates
  * utilities from (bg-accent, text-secondary, border-field, rounded-card, …).
  * This file is the whole theme.
  */
 :root {
   color-scheme: light;
-  --bg: #fafbfc;
-  --bg-secondary: #eef0f4;
-  --fg: #1c2333;
-  --theme-accent: #2a6df0;
+  /* The window itself, behind the inset panels; panels are --bg, their headers --bg-secondary. */
+  --shell: #e8eaee;
+  --bg: #ffffff;
+  --bg-secondary: #f6f7f9;
+  --popover-bg: #ffffff;
+  --fg: #1e2129;
+  /* Accent text, icons and rings; --accent-fill is the solid shade behind --accent-fg (buttons, switches). */
+  --theme-accent: #2a5fce;
+  --accent-fill: #3068dc;
   --accent-fg: #ffffff;
-  --selection: #2a6df0;
-  /* How much of the sidebar colour covers the window's vibrancy (see "Vibrancy" below). */
-  --sidebar-opacity: 72%;
+  --focus-ring: #3771e1;
+  --selection: #3771e1;
+  /* How much of the shell colour covers the window's vibrancy (see "Vibrancy" below). */
+  --shell-opacity: 92%;
 
   /* Status and category colours. Light-theme shades are dark enough for AA
      text on --bg and on their own 15% tint. */
-  --support-green: #15803d;
-  --support-blue: #1d5fd6;
-  --support-yellow: #a16207;
-  --support-red: #c81e1e;
-  --support-orange: #c2410c;
-  --support-purple: #7e3fd4;
-  --support-magenta: #b5257f;
-  --support-teal: #0f766e;
-  --support-gray: #5b6577;
+  --support-green: #1c6b35;
+  --support-blue: #1f57c0;
+  --support-yellow: #7a4f00;
+  --support-red: #b3201f;
+  --support-orange: #9a3f0c;
+  --support-purple: #7440c8;
+  --support-magenta: #a3246f;
+  --support-teal: #0d675e;
+  --support-gray: #555b68;
 
-  --cm-keyword: #7c3aed;
-  --cm-string: #15803d;
+  --cm-keyword: #7440c8;
+  --cm-string: #1c6b35;
   --cm-comment: #6b7280;
-  --cm-number: #b45309;
-  --cm-function: #2a6df0;
-  --cm-property: #0f766e;
-  --cm-type: #0369a1;
-  --cm-tag: #be123c;
+  --cm-number: #9a3f0c;
+  --cm-function: #1f57c0;
+  --cm-property: #1f57c0;
+  --cm-type: #0d675e;
+  --cm-tag: #b3201f;
 }
 
-/* Dark seeds follow the ob_dark terminal palette (background #182028,
-   foreground #F8F8F2, cyan #8BE9FD) so app chrome and terminal match. The
-   accent is light, so text on it is dark. */
+/* Charcoal, with a restrained blue. The accent text shade is light, so solid
+   fills use the deeper --accent-fill with white text. */
 .dark {
   color-scheme: dark;
-  --bg: #182028;
-  --bg-secondary: #10171d;
-  --fg: #f8f8f2;
-  --theme-accent: #8be9fd;
-  --accent-fg: #0b1015;
-  --selection: #8be9fd;
-  --sidebar-opacity: 66%;
+  --shell: #25282c;
+  --bg: #191a1d;
+  --bg-secondary: #1f2124;
+  --popover-bg: #2b2d31;
+  --fg: #dfe1e5;
+  --theme-accent: #82abf8;
+  --accent-fill: #3771e1;
+  --accent-fg: #ffffff;
+  --focus-ring: #4d86ef;
+  --selection: #4d86ef;
 
-  --support-green: #50fa7b;
-  --support-blue: #6cb6ff;
-  --support-yellow: #f1fa8c;
-  --support-red: #ff6e6e;
-  --support-orange: #ffb86c;
-  --support-purple: #bd93f9;
-  --support-magenta: #ff79c6;
-  --support-teal: #5eead4;
-  --support-gray: #a7b0c0;
+  --support-green: #6cc474;
+  --support-blue: #74a8f7;
+  --support-yellow: #e3b74f;
+  --support-red: #f58a8a;
+  --support-orange: #e9a06a;
+  --support-purple: #b99af2;
+  --support-magenta: #e489c4;
+  --support-teal: #55c2b2;
+  --support-gray: #a4a7af;
 
-  --cm-keyword: #c084fc;
-  --cm-string: #86efac;
-  --cm-comment: #7d88ab;
-  --cm-number: #fbbf24;
-  --cm-function: #5b9dff;
-  --cm-property: #5eead4;
-  --cm-type: #38bdf8;
-  --cm-tag: #fb7185;
+  --cm-keyword: #b99af2;
+  --cm-string: #6cc474;
+  --cm-comment: #868a93;
+  --cm-number: #e9a06a;
+  --cm-function: #74a8f7;
+  --cm-property: #74a8f7;
+  --cm-type: #55c2b2;
+  --cm-tag: #f58a8a;
 }
 
 /* Terminals stay dark in both themes. Re-seeding the same variables on the
    subtree means every token utility inside (text-primary, border-separator,
-   bg-control, …) follows ob_dark without separate classes. Keep in sync with
-   renderer/workspace/terminal/terminal-theme.ts. */
+   bg-control, …) follows without separate classes. Text and ANSI colours are
+   ob_dark's; the background is the charcoal of the other panels. Keep in sync
+   with renderer/workspace/terminal/terminal-theme.ts. */
 .terminal-surface {
   color-scheme: dark;
-  --bg: #182028;
-  --bg-secondary: #10171d;
+  --bg: #191a1d;
+  --bg-secondary: #1f2124;
+  --popover-bg: #2b2d31;
   --fg: #f8f8f2;
-  --theme-accent: #8be9fd;
-  --accent-fg: #0b1015;
-  --selection: #8be9fd;
+  --theme-accent: #82abf8;
+  --accent-fill: #3771e1;
+  --accent-fg: #ffffff;
+  --focus-ring: #4d86ef;
+  --selection: #4d86ef;
   --support-green: #50fa7b;
   --support-blue: #6cb6ff;
   --support-yellow: #f1fa8c;
@@ -101,9 +113,42 @@
   color: var(--fg);
 }
 
+/* Transfers squeezed to its minimum: tighter rows, so the header and one whole row fit. */
+@custom-variant short-transfers (@container transfers (height < 90px));
+/* A terminal pane too short for its messages and buttons to stack. */
+@custom-variant short-pane (@container pane (height < 100px));
+/* Windows with no height to spare, down to the 420px popout. SHORT_WINDOW in lib/toast-clearance.ts matches it. */
+@custom-variant short-window (@media (height < 640px));
+
+:root {
+  --toast-width: 356px;
+  --toast-rest: 36px;
+  --toast-side: 24px;
+}
+@media (height < 640px) {
+  :root {
+    --toast-width: min(420px, 50vw);
+    --toast-rest: 30px;
+    --toast-side: 10px;
+  }
+}
+
+/* Beside or under a notification instead of behind it. toast-clearance.ts sets --toast-aside to 0 when it's elsewhere. */
+:root:has([data-sonner-toast][data-removed="false"]) {
+  .toast-aside {
+    /* 14px: the notification's close button sticks out, and a gap. */
+    padding-right: var(--toast-aside, calc(var(--toast-width) + var(--toast-side) + 14px));
+  }
+  .toast-scroll-room {
+    padding-bottom: 8rem;
+  }
+}
+
 @theme inline {
   --color-accent: var(--theme-accent);
+  --color-accent-fill: var(--accent-fill);
   --color-accent-foreground: var(--accent-fg);
+  --color-focus: var(--focus-ring);
   --color-primary: var(--fg);
   --color-secondary: color-mix(in oklab, var(--fg) 68%, transparent);
   --color-tertiary: color-mix(in oklab, var(--fg) 48%, transparent);
@@ -112,12 +157,12 @@
   --color-control: color-mix(in oklab, var(--fg) 12%, transparent);
   --color-control-subtle: color-mix(in oklab, var(--fg) 7%, transparent);
   --color-field: color-mix(in oklab, var(--fg) 26%, transparent);
-  --color-separator: color-mix(in oklab, var(--fg) 18%, transparent);
-  --color-popover: var(--bg-secondary);
-  /* --chrome-opacity is 100% except in windows showing vibrancy (below). */
-  --color-chrome: color-mix(in oklab, var(--bg-secondary) var(--chrome-opacity, 100%), transparent);
-  /* Sidebar and icon rail: translucent where the window shows vibrancy. */
-  --color-sidebar: color-mix(in oklab, var(--bg-secondary) var(--sidebar-opacity), transparent);
+  --color-separator: color-mix(in oklab, var(--fg) 11%, transparent);
+  --color-popover: var(--popover-bg);
+  /* The window around the panels: translucent where it shows vibrancy (below). */
+  --color-shell: color-mix(in oklab, var(--shell) var(--chrome-opacity, 100%), transparent);
+  /* Toolbars and lists that belong to a panel. */
+  --color-chrome: var(--bg-secondary);
   /* The page and text colours themselves, for ring-offset-bg, border-bg, from-fg/5 and similar. */
   --color-bg: var(--bg);
   --color-fg: var(--fg);
@@ -144,6 +189,7 @@
   --text-small: 0.6875rem;
   --text-small--line-height: 0.9375rem;
 
+  --radius-panel: 0.5625rem;
   --radius-card: 0.75rem;
   --radius-medium: 0.5rem;
   --radius-pill: 999px;
@@ -199,31 +245,46 @@ input:read-only {
 }
 
 /* One keyboard-focus ring for hand-made controls. Primitives draw their own
-   ring (focus-visible:ring-2 ring-accent/50) and switch this outline off. */
+   ring (focus-visible:ring-2 ring-focus) and switch this outline off. */
 @layer base {
   :focus-visible {
-    outline: 2px solid color-mix(in oklab, var(--theme-accent) 50%, transparent);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
 }
 
 /* Vibrancy: main/index.ts gives the main and Settings windows a transparent
-   background over the macOS sidebar material. Windows with a translucent
-   sidebar (the icon rail and Settings' list carry data-vibrant-sidebar) let it
-   show through: the page itself turns transparent, the content area stays
-   opaque, and the chrome (title bar, tab strip, sidebar, status bar) takes the
-   translucent sidebar colour. Popovers, dialogs and terminals keep their own
-   opaque backgrounds. */
+   background over the macOS sidebar material. In windows whose frame carries
+   data-vibrant-sidebar the page itself turns transparent and the frame
+   (bg-shell) lets a little of the material through. Everything that holds
+   content is a .panel, popover, dialog or terminal, and those are opaque. */
 body:has([data-vibrant-sidebar]) {
   background: transparent;
-  --chrome-opacity: var(--sidebar-opacity);
+  --chrome-opacity: var(--shell-opacity);
 }
-.terminal-surface {
-  --chrome-opacity: 100%;
-}
-body:has([data-vibrant-sidebar]) main,
-body:has([data-vibrant-sidebar]) [data-opaque-content] {
-  background: var(--bg);
+
+/* An inset, rounded surface on the shell. With data-focus-outline it shows a
+   complete outline while it holds the keyboard focus. The outline is an
+   overlay, so rows and editors painted up to the edge can't cover it. */
+@layer components {
+  .panel {
+    position: relative;
+    overflow: hidden;
+    border-radius: var(--radius-panel);
+    background: var(--bg);
+  }
+  .panel[data-focus-outline]::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 20;
+    border: 1px solid transparent;
+    border-radius: inherit;
+    pointer-events: none;
+  }
+  .panel[data-focus-outline]:focus-within::after {
+    border-color: var(--focus-ring);
+  }
 }
 
 /* Native window dragging (traffic-light-safe title bars). Toolbar sets

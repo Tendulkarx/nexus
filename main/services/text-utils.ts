@@ -24,6 +24,11 @@ export function isBinaryContent(buffer: Buffer): boolean {
   return buffer.includes(0);
 }
 
+/** Whether the bytes survive a trip through a string: saving text decoded from anything else would corrupt it. */
+export function isUtf8(buffer: Buffer): boolean {
+  return Buffer.from(buffer.toString("utf-8"), "utf-8").equals(buffer);
+}
+
 /** Converts a raw buffer (already capped at PREVIEW_MAX_BYTES) into a text-preview result, detecting binary content. */
 export function toTextPreview(buffer: Buffer): ReadFileResult {
   const isBinary = isBinaryContent(buffer);

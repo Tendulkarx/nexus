@@ -1,6 +1,6 @@
 import * as React from "react";
 import { Button, Input, Text, ScrollArea } from "@renderer/lib/ui";
-import { SearchIcon, Loader2Icon, AlertCircleIcon } from "lucide-react";
+import { SearchIcon, Loader2Icon, AlertCircleIcon, FolderIcon } from "lucide-react";
 import { ipc } from "@renderer/lib/ipc";
 import { friendlyFsError } from "@shared/error-message";
 import type { SearchMatch } from "@shared/ipc-contract";
@@ -10,6 +10,9 @@ interface SearchDialogProps {
   sessionId: string;
   rootPath: string;
   onClose: () => void;
+  /** Opens the file in the editor at the matching line. */
+  onOpenMatch: (match: SearchMatch) => void;
+  /** Shows the file's folder in the pane instead. */
   onNavigate: (path: string) => void;
 }
 
@@ -31,7 +34,7 @@ type SearchState =
  * remote:search has no abort, so the remote command finishes on its own and
  * its result is ignored.
  */
-export function SearchDialog({ sessionId, rootPath, onClose, onNavigate }: SearchDialogProps) {
+export function SearchDialog({ sessionId, rootPath, onClose, onOpenMatch, onNavigate }: SearchDialogProps) {
   const [query, setQuery] = React.useState("");
   const [state, setState] = React.useState<SearchState>({ status: "idle" });
   const runRef = React.useRef(0);
@@ -119,22 +122,39 @@ export function SearchDialog({ sessionId, rootPath, onClose, onNavigate }: Searc
         ) : (
           <ScrollArea className="h-full">
             {state.matches.map((m, i) => (
-              <button
+              <div
                 key={`${m.path}:${m.line}:${i}`}
-                type="button"
-                className="w-full flex flex-col items-start gap-0.5 px-3 py-1.5 hover:bg-control-subtle focus-visible:bg-control-subtle outline-none text-left border-b border-separator last:border-b-0"
-                onClick={() => {
-                  onNavigate(parentDir(m.path));
-                  onClose();
-                }}
+                className="flex items-center gap-1 pr-2 border-b border-separator last:border-b-0 hover:bg-control-subtle focus-within:bg-control-subtle"
               >
-                <Text variant="small-strong" truncate className="w-full font-mono">
-                  {m.path}:{m.line}
-                </Text>
-                <Text variant="small" color="tertiary" truncate className="w-full font-mono">
-                  {m.snippet}
-                </Text>
-              </button>
+                <button
+                  type="button"
+                  className="flex-1 min-w-0 flex flex-col items-start gap-0.5 px-3 py-1.5 outline-none text-left"
+                  onClick={() => {
+                    onOpenMatch(m);
+                    onClose();
+                  }}
+                >
+                  <Text variant="small-strong" truncate className="w-full font-mono">
+                    {m.path}:{m.line}
+                  </Text>
+                  <Text variant="small" color="tertiary" truncate className="w-full font-mono">
+                    {m.snippet}
+                  </Text>
+                </button>
+                <Button
+                  variant="transparent"
+                  size="small"
+                  iconOnly
+                  aria-label={`Show ${m.path} in its folder`}
+                  title="Show in folder"
+                  onClick={() => {
+                    onNavigate(parentDir(m.path));
+                    onClose();
+                  }}
+                >
+                  <FolderIcon className="size-3.5" />
+                </Button>
+              </div>
             ))}
           </ScrollArea>
         );

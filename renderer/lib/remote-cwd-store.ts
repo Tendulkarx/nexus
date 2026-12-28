@@ -34,3 +34,16 @@ export function reportRemoteCwd(sessionId: string, path: string): void {
 export function useRemoteCwd(sessionId: string): RemoteCwdUpdate | undefined {
   return React.useSyncExternalStore(subscribe, () => cwdBySession.get(sessionId));
 }
+
+const revealListeners = new Set<(sessionId: string) => void>();
+
+/** Takes the session's file panes to `path` and brings its Files view forward. */
+export function revealRemoteFolder(sessionId: string, path: string): void {
+  reportRemoteCwd(sessionId, path);
+  for (const l of revealListeners) l(sessionId);
+}
+
+export function onRevealRemote(listener: (sessionId: string) => void): () => void {
+  revealListeners.add(listener);
+  return () => revealListeners.delete(listener);
+}

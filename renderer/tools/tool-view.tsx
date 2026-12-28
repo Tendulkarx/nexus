@@ -1,9 +1,10 @@
 import * as React from "react";
 import type { ComponentType } from "react";
-import { Loader2Icon, RadarIcon, NetworkIcon, DiffIcon, FolderTreeIcon, BeerIcon, CalendarClockIcon } from "lucide-react";
+import { Loader2Icon, RadarIcon, NetworkIcon, DiffIcon, FolderTreeIcon, BeerIcon, CalendarClockIcon, ArrowDownUpIcon } from "lucide-react";
 import type { ToolId } from "./tool-tabs";
 
 export const TOOL_ICONS: Record<ToolId, ComponentType<{ className?: string }>> = {
+  transfers: ArrowDownUpIcon,
   "port-scanner": RadarIcon,
   "network-scanner": NetworkIcon,
   diff: DiffIcon,
@@ -19,6 +20,9 @@ export interface ToolProps {
 
 // Each tool is its own chunk, loaded the first time its tab opens.
 const TOOL_COMPONENTS: Record<ToolId, React.LazyExoticComponent<ComponentType<ToolProps>>> = {
+  transfers: React.lazy(() =>
+    import("@renderer/workspace/transfer-queue/transfers-view").then((m) => ({ default: m.TransfersView })),
+  ),
   "port-scanner": React.lazy(() => import("./port-scanner").then((m) => ({ default: m.PortScannerTool }))),
   "network-scanner": React.lazy(() => import("./network-scanner").then((m) => ({ default: m.NetworkScannerTool }))),
   diff: React.lazy(() => import("./diff-tool").then((m) => ({ default: m.DiffTool }))),

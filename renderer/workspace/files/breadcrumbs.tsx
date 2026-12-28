@@ -1,3 +1,4 @@
+import * as React from "react";
 import { Button } from "@renderer/lib/ui";
 import { ChevronRightIcon, HomeIcon } from "lucide-react";
 
@@ -16,13 +17,26 @@ function splitPath(path: string): { label: string; path: string }[] {
   ];
 }
 
-/** Home button, then each folder from the root; the current folder is plain text. */
+/**
+ * Home button, then each folder from the root; the current folder is plain text.
+ * When they don't all fit, the row scrolls and stays at the current folder.
+ */
 export function Breadcrumbs({ path, homePath, onNavigate }: BreadcrumbsProps) {
   const segments = splitPath(path);
+  const listRef = React.useRef<HTMLOListElement>(null);
+  React.useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list) return;
+    const showCurrent = () => (list.scrollLeft = list.scrollWidth);
+    showCurrent();
+    const observer = new ResizeObserver(showCurrent);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [path]);
   const atHome = path.replace(/\/+$/, "") === homePath.replace(/\/+$/, "");
 
   return (
-    <nav aria-label="Folder path" className="flex items-center gap-0.5 px-2 py-0.5 overflow-x-auto min-w-0">
+    <nav aria-label="Folder path" className="flex items-center gap-0.5 px-2 py-0.5 min-w-0">
       <Button
         variant="transparent"
         size="small"
@@ -35,11 +49,11 @@ export function Breadcrumbs({ path, homePath, onNavigate }: BreadcrumbsProps) {
         <HomeIcon className="size-3.5 text-secondary" />
       </Button>
 
-      <ol className="flex items-center gap-0.5 min-w-0">
+      <ol ref={listRef} className="flex items-center gap-0.5 min-w-0 overflow-x-auto [scrollbar-width:none]">
         {segments.map((seg, i) => {
           const current = i === segments.length - 1;
           return (
-            <li key={seg.path} className="flex items-center gap-0.5 min-w-0">
+            <li key={seg.path} className="flex items-center gap-0.5 shrink-0">
               {i > 0 && <ChevronRightIcon className="size-3 text-quaternary shrink-0" aria-hidden="true" />}
               {current ? (
                 <span aria-current="page" className="px-1.5 text-xs text-primary font-medium truncate max-w-[160px]">

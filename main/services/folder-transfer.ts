@@ -10,6 +10,12 @@
  * the folder being uploaded; symlinked folders are skipped so a loop can't
  * recurse forever. Problems with single entries are reported in `skipped`
  * rather than failing the whole folder.
+ *
+ * Files already at the destination are replaced only if the user agreed to it
+ * for the folder (`replaceExisting`) and they were there when it was queued,
+ * and only while they still look as they did then. Every other file is queued
+ * as "nothing there", so one that appears before or during its copy stops as a
+ * conflict instead of being overwritten. So does one that can't be compared.
  */
 import { randomUUID } from "crypto";
 import type { Dirent } from "fs";
@@ -24,16 +30,19 @@ import { emitToRenderer } from "./ipc-emitter.js";
 import { notify } from "./notification-service.js";
 import { isSafeEntryName } from "./path-containment.js";
 import { sessionManager } from "./session-manager.js";
-import { transferManager, type TransferResult } from "./transfer-manager.js";
+import { stampLocal } from "./transfer-checks.js";
+import { transferManager, type StartOptions, type TransferResult } from "./transfer-manager.js";
 import type { BaseSession } from "./sessions/base-session.js";
 
 import { IPC } from "../../renderer/shared/ipc-contract.js";
+import { originOf } from "../../renderer/shared/transfer-origin.js";
 import type {
   ActivityLogEventType,
   TransferDirection,
   TransferFolderRequest,
   TransferFolderResult,
   TransferFolderSkipped,
+  TransferFileStamp,
   TransferItem,
 } from "@shared/ipc-contract";
 
@@ -45,7 +54,8 @@ export const MAX_FOLDER_FILES = 50_000;
 export interface WalkedTree {
   /** posix-relative folder paths, parents before children ("" is the root itself and is not listed) */
   dirs: string[];
-  files: { relPath: string; size: number }[];
+  /** `stamp` is set for local files that could be read. */
+  files: { relPath: string; size: number; stamp?: TransferFileStamp }[];
   skipped: TransferFolderSkipped[];
 }
 
@@ -91,8 +101,8 @@ export async function walkLocalTree(root: string): Promise<WalkedTree> {
       } else if (d.isDirectory()) {
         subdirs.push(childRel);
       } else if (d.isFile()) {
-        const size = (await fsp.stat(childAbs).catch(() => null))?.size ?? 0;
-        tree.files.push({ relPath: childRel, size });
+        const stamp = (await stampLocal(childAbs).catch(() => null)) ?? undefined;
+        tree.files.push({ relPath: childRel, size: stamp?.size ?? 0, stamp });
       } else if (d.isSymbolicLink()) {
         const real = await fsp.realpath(childAbs).catch(() => null);
         const st = real ? await fsp.stat(real).catch(() => null) : null;
@@ -101,7 +111,12 @@ export async function walkLocalTree(root: string): Promise<WalkedTree> {
           tree.skipped.push({ path: childAbs, reason: "Symbolic link leads outside the folder" });
         else if (st.isDirectory())
           tree.skipped.push({ path: childAbs, reason: "Symbolic link to a folder (not followed)" });
-        else if (st.isFile()) tree.files.push({ relPath: childRel, size: st.size });
+        else if (st.isFile())
+          tree.files.push({
+            relPath: childRel,
+            size: st.size,
+            stamp: { size: st.size, mtime: st.mtimeMs, isDir: false },
+          });
         else tree.skipped.push({ path: childAbs, reason: "Not a regular file" });
       } else {
         tree.skipped.push({ path: childAbs, reason: "Not a regular file" });
@@ -161,7 +176,7 @@ export interface FolderTransferDeps {
     sessionId: string,
     localPath: string,
     remotePath: string,
-    options: { silent?: boolean },
+    options: StartOptions,
   ): { transferId: string; done: Promise<TransferResult> };
   emit(channel: string, payload: unknown): void;
   recordActivity(type: ActivityLogEventType, message: string, detail?: string): Promise<void>;
@@ -181,6 +196,40 @@ const defaultDeps: FolderTransferDeps = {
   },
 };
 
+/**
+ * The files (relPaths) already at the destination, as a transfer will see them when it checks. What can't be looked at,
+ * or has no modification time to notice a change by, is left out, so it asks.
+ */
+async function findExisting(
+  direction: TransferDirection,
+  session: BaseSession,
+  request: TransferFolderRequest,
+  relPaths: string[],
+): Promise<Map<string, TransferFileStamp>> {
+  const existing = new Map<string, TransferFileStamp>();
+  const note = async (rel: string, look: () => Promise<TransferFileStamp | null>) => {
+    const stamp = await look().catch(() => null);
+    if (stamp && stamp.mtime !== 0) existing.set(rel, stamp);
+  };
+  if (direction === "download") {
+    await mapLimit(relPaths, WALK_CONCURRENCY, (rel) =>
+      note(rel, () => stampLocal(path.join(request.localPath, ...rel.split("/")))),
+    );
+    return existing;
+  }
+  const wanted = new Set(relPaths);
+  const dirs = [...new Set(relPaths.map((rel) => path.posix.dirname(rel)))];
+  await mapLimit(dirs, WALK_CONCURRENCY, async (dir) => {
+    const listing = await session.list(path.posix.join(request.remotePath, dir)).catch(() => null);
+    for (const entry of listing?.entries ?? []) {
+      const rel = path.posix.join(dir, entry.name);
+      // Not the listing's own stamp: a link's, or an FTP listing's, differs from what the transfer's check reports.
+      if (wanted.has(rel)) await note(rel, () => session.stat(path.posix.join(request.remotePath, rel)));
+    }
+  });
+  return existing;
+}
+
 function isUnder(dirRel: string, fileRel: string): boolean {
   return fileRel.startsWith(`${dirRel}/`);
 }
@@ -199,6 +248,8 @@ export class FolderTransferService {
   private async run(direction: TransferDirection, request: TransferFolderRequest): Promise<TransferFolderResult> {
     const { sessionId, localPath, remotePath } = request;
     const session = this.deps.getSession(sessionId);
+    // Taken now: the session can close during the walk, and its files still have to say which server they were for.
+    const origin = originOf(session.info) ?? undefined;
     const tree = direction === "upload" ? await walkLocalTree(localPath) : await walkRemoteTree(session, remotePath);
 
     // Create the destination folders, parents first. A folder that can't be made takes its files with it.
@@ -226,14 +277,32 @@ export class FolderTransferService {
       await makeDir(dir);
     }
 
+    const files = tree.files.filter((file) => !failedDirs.some((f) => isUnder(f, file.relPath)));
+    const replaceable = request.replaceExisting
+      ? await findExisting(
+          direction,
+          session,
+          request,
+          files.map((f) => f.relPath),
+        )
+      : new Map<string, TransferFileStamp>();
+
     const groupId = randomUUID();
+    const groupName = path.basename(direction === "upload" ? remotePath : localPath) || remotePath;
     const transferIds: string[] = [];
     const done: Promise<TransferResult>[] = [];
-    for (const file of tree.files) {
-      if (failedDirs.some((f) => isUnder(f, file.relPath))) continue;
+    for (const file of files) {
       const local = path.join(localPath, ...file.relPath.split("/"));
       const remote = path.posix.join(remotePath, file.relPath);
-      const started = this.deps.startTracked(direction, sessionId, local, remote, { silent: true });
+      const started = this.deps.startTracked(direction, sessionId, local, remote, {
+        silent: true,
+        size: file.size,
+        groupId,
+        groupName,
+        origin,
+        expectedDestination: replaceable.get(file.relPath) ?? null,
+        expectedSource: file.stamp,
+      });
       transferIds.push(started.transferId);
       done.push(started.done);
       const item: TransferItem = {
@@ -247,6 +316,9 @@ export class FolderTransferService {
         transferred: 0,
         total: file.size,
         bytesPerSec: 0,
+        groupId,
+        groupName,
+        origin,
       };
       this.deps.emit(IPC.transfer.queued, item);
     }
@@ -267,6 +339,16 @@ export class FolderTransferService {
     if (done.length === 0) return;
     const results = await Promise.all(done);
     if (results.every((r) => r.canceled)) return;
+    if (results.some((r) => r.paused)) {
+      const left = results.filter((r) => !r.ok).length;
+      this.deps
+        .recordActivity(
+          "transfer-error",
+          `${direction === "upload" ? "Upload" : "Download"} of ${folderName} interrupted with ${left} of ${results.length} file(s) left`,
+        )
+        .catch((err) => logger.warn("folder-transfer", "Failed to record activity log entry", err));
+      return;
+    }
     const failed = results.filter((r) => !r.ok && !r.canceled).length;
     const verb = direction === "upload" ? "Uploaded" : "Downloaded";
     const message =

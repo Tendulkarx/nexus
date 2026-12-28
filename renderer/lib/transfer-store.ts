@@ -7,18 +7,12 @@
  * (unknown transfer ids, a repeated progress tick), so subscribers bail out
  * without re-rendering. Only the touched session's map is copied.
  */
-import type { TransferItem, TransferStatus } from "@shared/ipc-contract";
+import type { TransferErrorEvent, TransferItem, TransferStatus } from "@shared/ipc-contract";
 
 /** Finished items kept per session; older done/canceled ones are dropped first, errors are never pruned. */
 export const MAX_ITEMS_PER_SESSION = 200;
 
-/** A transfer as the queue shows it: main's snapshot plus the folder transfer it belongs to, if any. */
-export interface QueueItem extends TransferItem {
-  /** transfer:uploadFolder / downloadFolder's groupId. */
-  groupId?: string;
-  /** The folder's name, for the group's heading. */
-  groupName?: string;
-}
+export type QueueItem = TransferItem;
 
 export type SessionTransfers = ReadonlyMap<string, QueueItem>;
 
@@ -33,19 +27,28 @@ export const EMPTY_TRANSFER_STATE: TransferState = { sessions: new Map(), owners
 
 export type TransferAction =
   | { type: "add"; item: QueueItem }
+  /** Transfers main already knew about when this window opened. */
+  | { type: "addMany"; items: readonly QueueItem[] }
+  /** Main's new account of a transfer (queued again); replaces the old one, maybe under another session. */
+  | { type: "update"; item: QueueItem }
   | { type: "active"; transferId: string }
   | { type: "progress"; transferId: string; transferred: number; total: number; bytesPerSec: number }
   | { type: "done"; transferId: string }
-  | { type: "error"; transferId: string; message: string }
+  | ({ type: "error" } & TransferErrorEvent)
   | { type: "cancel"; transferId: string }
   | { type: "clearCompleted"; sessionId: string }
-  /** Tags transfers already in the store with their folder transfer's group. */
-  | { type: "group"; groupId: string; groupName: string; transferIds: readonly string[] }
-  /** Drops one finished/failed/cancelled transfer (Retry replaces it with a new one). */
-  | { type: "remove"; transferId: string };
+  /** Drops transfers main has forgotten. */
+  | { type: "remove"; transferIds: readonly string[] }
+  /** A reconnect in place gave the session a new id: its transfers stay with its tab. */
+  | { type: "moveSession"; from: string; to: string };
 
 export function isPending(status: TransferStatus): boolean {
   return status === "queued" || status === "active";
+}
+
+/** Stopped, unfinished, and waiting for the user to retry or remove it. */
+export function needsAttention(status: TransferStatus): boolean {
+  return status === "paused" || status === "conflict" || status === "error";
 }
 
 function isPrunable(status: TransferStatus): boolean {
@@ -106,6 +109,29 @@ function updateItem(
   return withSession(state, sessionId, pruned, dropOwners(state.owners, copy, pruned));
 }
 
+function without(state: TransferState, transferIds: readonly string[]): TransferState {
+  if (transferIds.length === 0) return state;
+  const sessions = new Map(state.sessions);
+  const owners = new Map(state.owners);
+  const copies = new Map<string, Map<string, QueueItem>>();
+  for (const id of transferIds) {
+    const sessionId = owners.get(id);
+    if (sessionId === undefined) continue;
+    let copy = copies.get(sessionId);
+    if (!copy) {
+      copy = new Map(state.sessions.get(sessionId));
+      copies.set(sessionId, copy);
+    }
+    copy.delete(id);
+    owners.delete(id);
+  }
+  for (const [sessionId, copy] of copies) {
+    if (copy.size === 0) sessions.delete(sessionId);
+    else sessions.set(sessionId, copy);
+  }
+  return { sessions, owners };
+}
+
 export function transfersReducer(state: TransferState, action: TransferAction): TransferState {
   switch (action.type) {
     case "add": {
@@ -117,6 +143,55 @@ export function transfersReducer(state: TransferState, action: TransferAction): 
       const pruned = pruneSession(copy);
       const owners = new Map(state.owners).set(item.transferId, item.sessionId);
       return withSession(state, item.sessionId, pruned, dropOwners(owners, copy, pruned));
+    }
+    case "addMany": {
+      const fresh = action.items.filter((item) => !state.owners.has(item.transferId));
+      if (fresh.length === 0) return state;
+      // One copy per session, however many there are. Main lists oldest first, so what it lists goes in its order,
+      // ahead of any that were queued while the list was on its way.
+      const sessions = new Map(state.sessions);
+      const owners = new Map(state.owners);
+      const copies = new Map<string, Map<string, QueueItem>>();
+      for (const item of fresh) {
+        let copy = copies.get(item.sessionId);
+        if (!copy) {
+          copy = new Map();
+          copies.set(item.sessionId, copy);
+          sessions.set(item.sessionId, copy);
+        }
+        owners.set(item.transferId, item.sessionId);
+      }
+      for (const item of action.items) {
+        // A known one keeps its state, and the session it has moved to.
+        const sessionId = owners.get(item.transferId)!;
+        const known = state.sessions.get(sessionId)?.get(item.transferId);
+        copies.get(sessionId)?.set(item.transferId, known ?? item);
+      }
+      for (const [sessionId, copy] of copies) {
+        for (const [id, item] of state.sessions.get(sessionId) ?? []) if (!copy.has(id)) copy.set(id, item);
+      }
+      return { sessions, owners };
+    }
+    case "update": {
+      const { item } = action;
+      const previous = state.owners.get(item.transferId);
+      const cleared = previous === undefined || previous === item.sessionId ? state : without(state, [item.transferId]);
+      const items = new Map(cleared.sessions.get(item.sessionId)).set(item.transferId, item);
+      return withSession(cleared, item.sessionId, items, new Map(cleared.owners).set(item.transferId, item.sessionId));
+    }
+    case "moveSession": {
+      const items = state.sessions.get(action.from);
+      if (!items || action.from === action.to) return state;
+      const sessions = new Map(state.sessions);
+      const owners = new Map(state.owners);
+      const merged = new Map(state.sessions.get(action.to));
+      for (const [id, item] of items) {
+        merged.set(id, { ...item, sessionId: action.to });
+        owners.set(id, action.to);
+      }
+      sessions.delete(action.from);
+      sessions.set(action.to, merged);
+      return { sessions, owners };
     }
     case "active":
       return updateItem(state, action.transferId, (item) =>
@@ -155,7 +230,13 @@ export function transfersReducer(state: TransferState, action: TransferAction): 
       return updateItem(
         state,
         action.transferId,
-        (item) => ({ ...item, status: "error", error: action.message, bytesPerSec: 0 }),
+        (item) => ({
+          ...item,
+          status: action.status ?? "error",
+          error: action.message,
+          conflict: action.conflict,
+          bytesPerSec: 0,
+        }),
         true,
       );
     case "cancel":
@@ -173,37 +254,14 @@ export function transfersReducer(state: TransferState, action: TransferAction): 
       if (kept.size === items.size) return state;
       return withSession(state, action.sessionId, kept, dropOwners(state.owners, items, kept));
     }
-    case "group": {
-      // One copy per touched session, however many files the folder had.
-      const copies = new Map<string, Map<string, QueueItem>>();
-      for (const id of action.transferIds) {
-        const sessionId = state.owners.get(id);
-        const item = sessionId === undefined ? undefined : state.sessions.get(sessionId)?.get(id);
-        if (sessionId === undefined || !item || item.groupId === action.groupId) continue;
-        let copy = copies.get(sessionId);
-        if (!copy) {
-          copy = new Map(state.sessions.get(sessionId));
-          copies.set(sessionId, copy);
-        }
-        copy.set(id, { ...item, groupId: action.groupId, groupName: action.groupName });
-      }
-      if (copies.size === 0) return state;
-      const sessions = new Map(state.sessions);
-      for (const [sessionId, copy] of copies) sessions.set(sessionId, copy);
-      return { sessions, owners: state.owners };
-    }
-    case "remove": {
-      const sessionId = state.owners.get(action.transferId);
-      if (sessionId === undefined) return state;
-      const items = state.sessions.get(sessionId);
-      const existing = items?.get(action.transferId);
-      if (!items || !existing || isPending(existing.status)) return state;
-      const kept = new Map(items);
-      kept.delete(action.transferId);
-      const owners = new Map(state.owners);
-      owners.delete(action.transferId);
-      return withSession(state, sessionId, kept, owners);
-    }
+    case "remove":
+      return without(
+        state,
+        action.transferIds.filter((id) => {
+          const item = state.sessions.get(state.owners.get(id) ?? "")?.get(id);
+          return item !== undefined && !isPending(item.status);
+        }),
+      );
   }
 }
 
@@ -212,6 +270,10 @@ export interface QueueSummary {
   pending: number;
   done: number;
   failed: number;
+  /** Interrupted; never counted as done or as progress. */
+  paused: number;
+  /** Waiting for a Replace / Keep Both decision. */
+  conflicts: number;
   /** Bytes known so far across running and finished transfers of the current batch. */
   transferred: number;
   total: number;
@@ -232,6 +294,8 @@ export function summarizeQueue(items: Iterable<TransferItem>): QueueSummary {
   let pending = 0;
   let done = 0;
   let failed = 0;
+  let paused = 0;
+  let conflicts = 0;
   let transferred = 0;
   let total = 0;
   let bytesPerSec = 0;
@@ -239,6 +303,8 @@ export function summarizeQueue(items: Iterable<TransferItem>): QueueSummary {
   let progressUnits = 0;
   for (const item of items) {
     if (item.status === "error") failed++;
+    if (item.status === "paused") paused++;
+    if (item.status === "conflict") conflicts++;
     if (item.status === "done") {
       done++;
       progressUnits += 1;
@@ -258,7 +324,7 @@ export function summarizeQueue(items: Iterable<TransferItem>): QueueSummary {
   const count = done + pending;
   const fraction = count === 0 ? 0 : Math.min(1, progressUnits / count);
   const etaSeconds = pending > 0 && bytesPerSec > 0 && remaining > 0 ? remaining / bytesPerSec : null;
-  return { pending, done, failed, transferred, total, fraction, bytesPerSec, etaSeconds };
+  return { pending, done, failed, paused, conflicts, transferred, total, fraction, bytesPerSec, etaSeconds };
 }
 
 /** Number of queued or running transfers in a session's items. */

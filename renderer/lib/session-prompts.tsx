@@ -11,7 +11,7 @@ import { getPreferences, updatePreferences } from "./preferences";
 import type { ClosePrompt } from "./close-confirmation";
 
 type Request =
-  | { id: number; kind: "confirm"; prompt: ClosePrompt; resolve: (ok: boolean) => void }
+  | { id: number; kind: "confirm"; prompt: ClosePrompt; always: boolean; resolve: (ok: boolean) => void }
   | { id: number; kind: "password"; title: string; resolve: (secret: string | null) => void };
 
 let queue: Request[] = [];
@@ -43,7 +43,12 @@ function finish(id: number) {
  */
 export function confirmLiveClose(prompt: ClosePrompt): Promise<boolean> {
   if (!getPreferences().sessions.confirmCloseLiveSessions) return Promise.resolve(true);
-  return new Promise((resolve) => enqueue({ id: nextId++, kind: "confirm", prompt, resolve }));
+  return new Promise((resolve) => enqueue({ id: nextId++, kind: "confirm", prompt, always: false, resolve }));
+}
+
+/** Asks before losing unsaved work. Always asks: no preference turns this off. */
+export function confirmDiscard(prompt: ClosePrompt): Promise<boolean> {
+  return new Promise((resolve) => enqueue({ id: nextId++, kind: "confirm", prompt, always: true, resolve }));
 }
 
 /** Asks for a password; resolves null when cancelled. */
@@ -87,17 +92,19 @@ function ConfirmDialog({ request }: { request: Extract<Request, { kind: "confirm
         <Text variant="small" color="secondary">
           {request.prompt.description}
         </Text>
-        <div className="flex items-center gap-2">
-          <Checkbox id={checkboxId} checked={dontAsk} onCheckedChange={(v) => setDontAsk(v === true)} />
-          <label htmlFor={checkboxId} className="text-xs text-secondary select-none">
-            Don't ask again
-          </label>
-        </div>
+        {!request.always && (
+          <div className="flex items-center gap-2">
+            <Checkbox id={checkboxId} checked={dontAsk} onCheckedChange={(v) => setDontAsk(v === true)} />
+            <label htmlFor={checkboxId} className="text-xs text-secondary select-none">
+              Don't ask again
+            </label>
+          </div>
+        )}
         <div className="flex justify-end gap-2 pt-1">
-          <Button type="button" variant="filled" onClick={() => answer(false)}>
+          <Button type="button" variant="filled" onClick={() => answer(false)} autoFocus={request.always}>
             Cancel
           </Button>
-          <Button type="submit" variant="destructive" autoFocus>
+          <Button type="submit" variant="destructive" autoFocus={!request.always}>
             {request.prompt.confirmLabel}
           </Button>
         </div>

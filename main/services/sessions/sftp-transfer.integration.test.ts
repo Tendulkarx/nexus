@@ -26,6 +26,9 @@ vi.mock("./ssh-connect.js", async (importOriginal) => ({
   verifyHostKey: vi.fn(async () => true),
 }));
 
+import { TransferJournal, type TransferFile } from "../transfer-journal.js";
+import { TransferManager, type TransferManagerDeps } from "../transfer-manager.js";
+import { stampLocal } from "../transfer-checks.js";
 import { startSftpServer } from "../servers/sftp-server.js";
 import { TransferCanceledError } from "./base-session.js";
 import { CANCEL_SETTLE_MS } from "./sftp-transfer.js";
@@ -39,6 +42,7 @@ let root = "";
 let local = "";
 let server: RunningServer;
 let session: SshSession;
+let profile: ConnectionProfile;
 
 const noProgress = () => {};
 const signal = () => new AbortController().signal;
@@ -68,7 +72,7 @@ beforeAll(async () => {
     log: () => {},
     onFatal: () => {},
   });
-  const profile = {
+  profile = {
     id: "it",
     name: "it",
     protocol: "sftp",
@@ -99,6 +103,14 @@ describe("SshSession transfers against a real SFTP server", () => {
     await session.download("/big.bin", path.join(local, "back.bin"), noProgress, signal());
     expect((await fs.readFile(path.join(local, "back.bin"))).equals(data)).toBe(true);
     expect(await leftovers(local)).toEqual([]);
+  });
+
+  it("lists a file with the size and time a stat gives, which folder sync compares", async () => {
+    await fs.writeFile(path.join(root, "listed.txt"), "12345");
+    await fs.utimes(path.join(root, "listed.txt"), 1_700_000_000.75, 1_700_000_000.75);
+    const listed = (await session.list("/")).entries.find((e) => e.name === "listed.txt")!;
+    expect(await session.stat("/listed.txt")).toEqual({ size: listed.size, mtime: listed.mtime, isDir: false });
+    expect(listed.mtime).toBeGreaterThan(0);
   });
 
   it("replaces an existing remote file (backup-and-swap path) and saves quick edits", async () => {
@@ -164,4 +176,91 @@ describe("SshSession transfers against a real SFTP server", () => {
     await session.upload(path.join(local, "conf.txt"), "/after-cancel.txt", noProgress, signal());
     expect(await fs.readFile(path.join(root, "after-cancel.txt"), "utf8")).toBe("new contents");
   }, 20_000);
+
+  // Root can write anywhere, so there's nothing to refuse.
+  it.skipIf(process.getuid?.() === 0)("leaves an existing file alone in a folder that takes no new files", async () => {
+    const folder = path.join(root, "locked");
+    const file = path.join(folder, "app.conf");
+    await fs.mkdir(folder);
+    await fs.writeFile(file, "original");
+    const { ino, mtimeMs } = await fs.stat(file);
+    const src = path.join(local, "app.conf");
+    await fs.writeFile(src, "mine");
+    await fs.chmod(folder, 0o555);
+    try {
+      await expect(session.upload(src, "/locked/app.conf", noProgress, signal())).rejects.toThrow(
+        /server's copy is unchanged/,
+      );
+      expect(await fs.readFile(file, "utf8")).toBe("original");
+      expect(await fs.stat(file)).toMatchObject({ ino, mtimeMs });
+    } finally {
+      await fs.chmod(folder, 0o755);
+    }
+  });
+
+  it("stats files, folders and absences", async () => {
+    await fs.writeFile(path.join(root, "stat.txt"), "12345");
+    const found = await session.stat("/stat.txt");
+    expect(found).toMatchObject({ size: 5, isDir: false });
+    expect(Math.abs(found!.mtime - Date.now())).toBeLessThan(60_000);
+    expect(await session.stat("/")).toMatchObject({ isDir: true });
+    expect(await session.stat("/not-there")).toBeNull();
+  });
+});
+
+describe("recovering an interrupted transfer over a real connection", () => {
+  it("pauses when the connection closes, restores after a restart, and asks before replacing a changed file", async () => {
+    const big = path.join(local, "recover.bin");
+    await fs.writeFile(big, Buffer.alloc(32 * 1024 * 1024, 3));
+    await fs.writeFile(path.join(root, "recover.bin"), "version one");
+    let saved: TransferFile = { version: 1, origins: [], transfers: [] };
+    const store = {
+      load: async () => structuredClone(saved),
+      save: async (f: TransferFile) => void (saved = structuredClone(f)),
+    };
+    const sessions = new Map<string, SshSession>();
+    const deps = (): TransferManagerDeps => ({
+      getSession: (id) => {
+        const found = sessions.get(id);
+        if (!found) throw new Error(`No active session: ${id}`);
+        return found;
+      },
+      emit: () => {},
+      recordActivity: async () => {},
+      notify: () => {},
+      defer: (fn) => setImmediate(fn),
+      stampLocal,
+      journal: new TransferJournal(store),
+    });
+    const statusOf = async (manager: TransferManager) => (await manager.list())[0];
+
+    sessions.set("one", await SshSession.connect("one", profile, "s3cret"));
+    const first = new TransferManager(deps());
+    const id = first.start("upload", "one", big, "/recover.bin");
+    await vi.waitFor(async () => expect((await statusOf(first))!.transferred).toBeGreaterThan(0), { interval: 1 });
+    first.pauseForSession("one");
+    await vi.waitFor(async () => expect(await statusOf(first)).toMatchObject({ status: "paused" }), { timeout: 8000 });
+    await sessions.get("one")!.close();
+    sessions.clear();
+    await first.flush();
+    expect(await fs.readFile(path.join(root, "recover.bin"), "utf8")).toBe("version one");
+    expect(JSON.stringify(saved)).not.toContain("s3cret");
+
+    // Someone else changes the file; Nexus restarts and reconnects.
+    await fs.writeFile(path.join(root, "recover.bin"), "version two, longer");
+    const second = new TransferManager(deps());
+    expect(await statusOf(second)).toMatchObject({ transferId: id, status: "paused" });
+    sessions.set("two", await SshSession.connect("two", profile, "s3cret"));
+    try {
+      expect(await second.retry([id], "two")).toEqual({ failed: [] });
+      await vi.waitFor(async () => expect(await statusOf(second)).toMatchObject({ status: "conflict" }));
+      expect(await fs.readFile(path.join(root, "recover.bin"), "utf8")).toBe("version two, longer");
+
+      await second.retry([id], "two", "replace");
+      await vi.waitFor(async () => expect(await second.list()).toEqual([]), { timeout: 10_000 });
+      expect((await fs.stat(path.join(root, "recover.bin"))).size).toBe(32 * 1024 * 1024);
+    } finally {
+      await sessions.get("two")!.close();
+    }
+  }, 30_000);
 });

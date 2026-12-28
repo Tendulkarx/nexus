@@ -1,6 +1,7 @@
 import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
+import { Writable } from "stream";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -11,6 +12,7 @@ import {
   resolveUploadTarget,
   sftpDownload,
   sftpUpload,
+  StagedReplaceError,
   type SftpChannel,
   type TransferChannels,
 } from "./sftp-transfer.js";
@@ -264,21 +266,57 @@ describe("sftpUpload", () => {
     expect(ch.links.get("/srv/link.txt")).toBe("/real/target.txt");
   });
 
-  it("writes an existing file in place when the folder won't take a temp file", async () => {
-    const ch = new FakeChannel();
-    ch.files.set("/etc/app.conf", { data: Buffer.from("old"), mode: 0o664 });
-    const realPut = ch.fastPut.getMockImplementation()!;
-    ch.fastPut.mockImplementation((src, dst, opts, cb) => {
-      if (dst.includes(".nexus-part")) return cb(Object.assign(new Error("Permission denied"), { code: 3 }));
-      return realPut(src, dst, opts, cb);
+  describe("over an existing file, in a folder that takes no temp file", () => {
+    const upload = async (ch: FakeChannel, dedicated: boolean, remotePath = "/etc/app.conf") => {
+      ch.files.set("/etc/app.conf", { data: Buffer.from("old"), mode: 0o664 });
+      const src = path.join(dir, "app.conf");
+      await fs.writeFile(src, "new");
+      const channels: TransferChannels = {
+        openDedicated: async () => (dedicated ? (ch as unknown as SftpChannel) : null),
+        shared: () => ch as unknown as SftpChannel,
+      };
+      return sftpUpload(channels, src, remotePath, () => {}, new AbortController().signal);
+    };
+
+    it.each([
+      ["permission denied", 3],
+      ["a plain failure, as for a read-only disk", 4],
+    ])("fails and never opens the file for writing (%s)", async (_name, code) => {
+      const ch = new FakeChannel();
+      ch.fastPut.mockImplementation((_src, _dst, _opts, cb) => cb(Object.assign(new Error("Refused"), { code })));
+      const failure = await upload(ch, true).catch((err: unknown) => err);
+      expect(failure).toBeInstanceOf(StagedReplaceError);
+      expect((failure as Error).message).toMatch(/server's copy is unchanged.*Get write access to that folder/);
+      expect(ch.fastPut.mock.calls.map((c) => c[1])).toEqual([expect.stringContaining(".nexus-part")]);
+      expect([...ch.files].map(([p, f]) => [p, f.data.toString()])).toEqual([["/etc/app.conf", "old"]]);
     });
-    const src = path.join(dir, "app.conf");
-    await fs.writeFile(src, "new");
 
-    await sftpUpload(channelsFor(ch), src, "/etc/app.conf", () => {}, new AbortController().signal);
+    it("does the same on the shared channel, and through a symlink", async () => {
+      const ch = new FakeChannel();
+      ch.links.set("/srv/link.conf", "/etc/app.conf");
+      const opened: string[] = [];
+      const createWriteStream = (dst: string) => {
+        opened.push(dst);
+        return new Writable({
+          construct: (cb) => cb(Object.assign(new Error("Permission denied"), { code: 3 })),
+          write: (_chunk, _enc, cb) => cb(),
+        });
+      };
+      Object.assign(ch, { createWriteStream });
+      await expect(upload(ch, false, "/srv/link.conf")).rejects.toBeInstanceOf(StagedReplaceError);
+      expect(opened).toEqual([expect.stringMatching(/^\/etc\/\.app\.conf\..*\.nexus-part$/)]);
+      expect(ch.files.get("/etc/app.conf")?.data.toString()).toBe("old");
+    });
 
-    expect(ch.files.get("/etc/app.conf")?.data.toString()).toBe("new");
-    expect([...ch.files.keys()]).toEqual(["/etc/app.conf"]);
+    it("passes on the server's own error when the upload broke off after the temp file was made", async () => {
+      const ch = new FakeChannel();
+      ch.fastPut.mockImplementation((_src, dst, _opts, cb) => {
+        ch.files.set(dst, { data: Buffer.from("n"), mode: 0o644 });
+        cb(Object.assign(new Error("Failure"), { code: 4 }));
+      });
+      await expect(upload(ch, true)).rejects.toThrow(/^Failure$/);
+      expect([...ch.files].map(([p, f]) => [p, f.data.toString()])).toEqual([["/etc/app.conf", "old"]]);
+    });
   });
 
   it("refuses to upload over a folder", async () => {

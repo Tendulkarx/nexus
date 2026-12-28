@@ -5,6 +5,7 @@
  * (persistence, local shell, SSH) and renderer (terminal, VNC, file views).
  */
 
+import { DISPLAY_RESOLUTIONS, type DisplayResolution } from "./display-resolution";
 import { DEFAULT_SHORTCUTS, normalizeShortcuts, type Shortcuts } from "./shortcuts";
 
 export type CursorStyle = "block" | "bar" | "underline";
@@ -53,6 +54,8 @@ export interface AppPreferences {
     showHiddenFiles: boolean;
   };
   remoteDesktop: {
+    /** Remote desktop size new RDP sessions start with. */
+    rdpResolution: DisplayResolution;
     vncFitToWindow: boolean;
     vncViewOnly: boolean;
     /** Copy text copied on the remote machine to this Mac, and allow "Send clipboard". */
@@ -97,7 +100,7 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
     confirmCloseLiveSessions: true,
   },
   files: { downloadDir: "", showHiddenFiles: false },
-  remoteDesktop: { vncFitToWindow: true, vncViewOnly: false, vncShareClipboard: true },
+  remoteDesktop: { rdpResolution: "fit", vncFitToWindow: true, vncViewOnly: false, vncShareClipboard: true },
   highlight: { enabled: true, rules: DEFAULT_HIGHLIGHT_RULES },
   shortcuts: DEFAULT_SHORTCUTS,
 };
@@ -197,6 +200,7 @@ export function normalizePreferences(input: unknown, base: AppPreferences = DEFA
       showHiddenFiles: bool(f.showHiddenFiles, base.files.showHiddenFiles),
     },
     remoteDesktop: {
+      rdpResolution: oneOf(r.rdpResolution, DISPLAY_RESOLUTIONS, base.remoteDesktop.rdpResolution),
       vncFitToWindow: bool(r.vncFitToWindow, base.remoteDesktop.vncFitToWindow),
       vncViewOnly: bool(r.vncViewOnly, base.remoteDesktop.vncViewOnly),
       vncShareClipboard: bool(r.vncShareClipboard, base.remoteDesktop.vncShareClipboard),

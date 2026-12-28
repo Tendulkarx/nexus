@@ -1,5 +1,6 @@
-import { FieldGroup } from "@renderer/lib/ui";
+import { FieldGroup, Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@renderer/lib/ui";
 import { usePreferences } from "@renderer/lib/preferences";
+import { DISPLAY_RESOLUTIONS, resolutionLabel, type DisplayResolution } from "@shared/display-resolution";
 import type { AppPreferences } from "@shared/preferences";
 import { SettingRow, SettingSwitch, savePreferences } from "./controls";
 
@@ -8,6 +9,24 @@ export function RemoteDesktopSettings() {
   const set = (patch: Partial<AppPreferences["remoteDesktop"]>) => savePreferences({ remoteDesktop: patch });
   return (
     <FieldGroup>
+      <SettingRow
+        id="rdp-resolution"
+        label="Resolution"
+        hint="RDP sessions start with this. Change it per session from its toolbar. Retina is sharper but sends four times the pixels."
+      >
+        <Select value={r.rdpResolution} onValueChange={(v) => set({ rdpResolution: v as DisplayResolution })}>
+          <SelectTrigger id="rdp-resolution" className="w-52">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {DISPLAY_RESOLUTIONS.map((resolution) => (
+              <SelectItem key={resolution} value={resolution}>
+                {resolutionLabel(resolution)}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </SettingRow>
       <SettingRow
         id="vnc-fit"
         label="Fit to window"

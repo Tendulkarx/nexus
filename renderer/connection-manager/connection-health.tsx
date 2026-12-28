@@ -99,18 +99,18 @@ const DOT_COLOR = {
 } as const;
 
 const DOT_LABEL = {
-  reachable: "Reachable",
-  unreachable: "Unreachable",
-  unknown: "Not checked yet",
+  reachable: "Port reachable",
+  unreachable: "Port check failed",
+  unknown: "Port not checked",
 } as const;
 
-interface HealthDotProps {
+interface ReachabilityStatusProps {
   host: string;
   port: number;
   className?: string;
 }
 
-export function HealthDot({ host, port, className }: HealthDotProps) {
+export function ReachabilityStatus({ host, port, className }: ReachabilityStatusProps) {
   const ref = React.useRef<HTMLSpanElement>(null);
   const seen = useSeenWhenIdle(ref);
   const { data } = useReachability(host, port, seen);
@@ -118,9 +118,12 @@ export function HealthDot({ host, port, className }: HealthDotProps) {
   return (
     <span
       ref={ref}
-      className={cn("inline-block size-2 rounded-full shrink-0", DOT_COLOR[status], className)}
-      title={DOT_LABEL[status]}
-    />
+      className={cn("inline-flex items-center gap-1.5 min-w-0", className)}
+      title="Last direct TCP port check; a failed check does not necessarily mean the connection will fail."
+    >
+      <span className={cn("size-2 rounded-full shrink-0", DOT_COLOR[status])} aria-hidden="true" />
+      <span className="truncate">{DOT_LABEL[status]}</span>
+    </span>
   );
 }
 

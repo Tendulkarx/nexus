@@ -9,8 +9,8 @@
 // xrdp server and a real Windows host. Live resize (RequestResize below) is
 // verified working against the Windows host specifically — xrdp registers
 // the "disp" channel's listener but has never been observed to actually open
-// it in testing, so it silently never takes effect there (not a bug on our
-// end: the channel connecting at all is purely up to the server).
+// it in testing, so a resize is reported as unsupported there (the channel
+// connecting at all is purely up to the server).
 #include "rdp_backend.h"
 
 #include <freerdp/client.h>
@@ -24,6 +24,7 @@
 #include <freerdp/scancode.h>
 #include <freerdp/settings.h>
 #include <winpr/handle.h>
+#include <winpr/input.h>
 #include <winpr/synch.h>
 
 #include <algorithm>
@@ -45,13 +46,8 @@ struct NexusRdpContext {
   nexus::DisplayStatusCallback* onStatus;
   nexus::CertificateVerifyCallback* onCertificateVerify;
   // Not owned — lets NexusVerifyCertificateEx block the connect handshake via
-  // RdpBackend::AwaitCertificateTrust (see rdp_backend.h).
+  // RdpBackend::VerifyCertificate (see rdp_backend.h).
   nexus::RdpBackend* backend;
-  // Set once the "disp" (Display Control, MS-RDPEDISP) dynamic virtual
-  // channel connects — see NexusChannelConnected. Null (and resize requests
-  // silently no-op) if the server doesn't support it. freerdp_context_new
-  // zero-initializes this struct, so this starts null without explicit init.
-  DispClientContext* disp;
 };
 
 NexusRdpContext* Ctx(rdpContext* context) { return reinterpret_cast<NexusRdpContext*>(context); }
@@ -61,15 +57,30 @@ NexusRdpContext* Ctx(rdpContext* context) { return reinterpret_cast<NexusRdpCont
 // as `context` (matching how client/common/client.c's own handler for other
 // channels works) — this is how a non-xfreerdp/SDL client (us) gets handed
 // the DispClientContext* for the "disp" channel once it's negotiated, since
-// nothing surfaces it any more directly than that.
+// nothing surfaces it any more directly than that. A server without the
+// channel never triggers it, and resizes are then reported as unsupported.
+// Runs on the drdynvc channel's own thread, not the worker.
+UINT NexusDisplayControlCaps(DispClientContext* disp, UINT32 maxMonitors, UINT32 factorA, UINT32 factorB) {
+  // MS-RDPEDISP 2.2.2.1: the largest total area is the product of all three.
+  uint64_t perMonitor = static_cast<uint64_t>(factorA) * factorB;
+  uint64_t maxArea = (perMonitor != 0 && maxMonitors > UINT64_MAX / perMonitor) ? UINT64_MAX : perMonitor * maxMonitors;
+  static_cast<nexus::RdpBackend*>(disp->custom)->SetDispReady(maxArea);
+  return CHANNEL_RC_OK;
+}
+
 void NexusChannelConnected(void* context, const ChannelConnectedEventArgs* e) {
   if (strcmp(e->name, DISP_DVC_CHANNEL_NAME) != 0) return;
-  Ctx(reinterpret_cast<rdpContext*>(context))->disp = reinterpret_cast<DispClientContext*>(e->pInterface);
+  auto* disp = reinterpret_cast<DispClientContext*>(e->pInterface);
+  auto* backend = Ctx(reinterpret_cast<rdpContext*>(context))->backend;
+  if (!disp) return;
+  disp->custom = backend;
+  backend->SetDispChannel(disp);
+  disp->DisplayControlCaps = NexusDisplayControlCaps;
 }
 
 void NexusChannelDisconnected(void* context, const ChannelDisconnectedEventArgs* e) {
   if (strcmp(e->name, DISP_DVC_CHANNEL_NAME) != 0) return;
-  Ctx(reinterpret_cast<rdpContext*>(context))->disp = nullptr;
+  Ctx(reinterpret_cast<rdpContext*>(context))->backend->SetDispChannel(nullptr);
 }
 
 BOOL NexusPreConnect(freerdp* instance) {
@@ -112,7 +123,7 @@ BOOL NexusPreConnect(freerdp* instance) {
   freerdp_settings_set_bool(settings, FreeRDP_SupportHeartbeatPdu, FALSE);
   freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransport, FALSE);
   // Certificate verification is real (see NexusVerifyCertificateEx /
-  // RdpBackend::AwaitCertificateTrust below) — a trust-on-first-use flow
+  // RdpBackend::VerifyCertificate below) — a trust-on-first-use flow
   // mirroring main/services/known-hosts-store.ts's SSH host-key handling.
   // IgnoreCertificate must stay FALSE (already FreeRDP's default; set
   // explicitly so this doesn't silently regress) so instance->VerifyCertificateEx
@@ -170,11 +181,7 @@ DWORD NexusVerifyCertificateEx(freerdp* instance, const char* /*host*/, UINT16 /
                                 const char* /*common_name*/, const char* /*subject*/,
                                 const char* /*issuer*/, const char* fingerprint, DWORD /*flags*/) {
   auto* ctx = Ctx(instance->context);
-  if (ctx->backend->StopRequested()) return 0;
-  if (ctx->onCertificateVerify && *ctx->onCertificateVerify) {
-    (*ctx->onCertificateVerify)(fingerprint ? fingerprint : "");
-  }
-  return ctx->backend->AwaitCertificateTrust() ? 1 : 0;
+  return ctx->backend->VerifyCertificate(fingerprint ? fingerprint : "", *ctx->onCertificateVerify) ? 1 : 0;
 }
 
 // FreeRDP calls this instead of NexusVerifyCertificateEx when ITS OWN
@@ -192,11 +199,7 @@ DWORD NexusVerifyChangedCertificateEx(freerdp* instance, const char* /*host*/, U
                                        const char* /*old_subject*/, const char* /*old_issuer*/,
                                        const char* /*old_fingerprint*/, DWORD /*flags*/) {
   auto* ctx = Ctx(instance->context);
-  if (ctx->backend->StopRequested()) return 0;
-  if (ctx->onCertificateVerify && *ctx->onCertificateVerify) {
-    (*ctx->onCertificateVerify)(new_fingerprint ? new_fingerprint : "");
-  }
-  return ctx->backend->AwaitCertificateTrust() ? 1 : 0;
+  return ctx->backend->VerifyCertificate(new_fingerprint ? new_fingerprint : "", *ctx->onCertificateVerify) ? 1 : 0;
 }
 
 // Credentials are pre-populated via settings in RunLoop() before connect —
@@ -258,6 +261,21 @@ namespace {
 // Upper bound on queued input so a stalled worker can't grow memory without
 // limit; extra events are dropped (the user just retypes).
 constexpr size_t kMaxQueuedInput = 1024;
+constexpr int kWheelNotch = 120;
+
+// MS-RDPEDISP allows only these three, and ignores both scale factors if either is invalid.
+UINT32 DeviceScaleFactor(int scalePercent) { return scalePercent >= 180 ? 180 : scalePercent >= 140 ? 140 : 100; }
+
+// macOS virtual key code to RDP scancode; 0 for a key with no PC equivalent.
+// Scancodes name the physical key, so the remote keyboard layout decides the character.
+uint32_t ScancodeForMacKey(uint16_t keyCode) {
+  if (keyCode == 0x3E) return RDP_SCANCODE_RCONTROL;  // WinPR's table has right Control as a Windows key
+  if (keyCode == 0x3F) return 0;                      // and Fn
+  DWORD vk = GetVirtualKeyCodeFromKeycode(keyCode, WINPR_KEYCODE_TYPE_APPLE);
+  if ((vk & 0xFF) == VK_NONE) return 0;
+  DWORD scancode = GetVirtualScanCodeFromVirtualKeyCode(vk, WINPR_KBD_TYPE_IBM_ENHANCED);
+  return MAKE_RDP_SCANCODE(scancode & 0xFF, (scancode & KBDEXT) != 0);
+}
 }  // namespace
 
 RdpBackend::RdpBackend() {
@@ -275,19 +293,21 @@ RdpBackend::~RdpBackend() {
 }
 
 void RdpBackend::Start(const RdpConnectOptions& options, FrameCallback onFrame, DisplayStatusCallback onStatus,
-                        CertificateVerifyCallback onCertificateVerify) {
+                        CertificateVerifyCallback onCertificateVerify, DesktopCallback onDesktop) {
   if (started_.exchange(true)) return;
   if (!inputEvent_) {
     if (onStatus) onStatus(false, "Couldn't start the Remote Desktop connection (event setup failed).");
     return;
   }
+  RequestResize(options.desktop);
   // The worker keeps the backend alive until it has finished tearing down,
   // however long after Stop() that is — see the threading notes in the header.
   std::shared_ptr<RdpBackend> self = shared_from_this();
   try {
     std::thread([self, options, onFrame = std::move(onFrame), onStatus = std::move(onStatus),
-                 onCertificateVerify = std::move(onCertificateVerify)]() mutable {
-      self->RunLoop(std::move(options), std::move(onFrame), std::move(onStatus), std::move(onCertificateVerify));
+                 onCertificateVerify = std::move(onCertificateVerify), onDesktop = std::move(onDesktop)]() mutable {
+      self->RunLoop(std::move(options), std::move(onFrame), std::move(onStatus), std::move(onCertificateVerify),
+                    std::move(onDesktop));
     }).detach();
   } catch (const std::system_error&) {
     // std::thread's constructor only throws when the OS refuses a thread;
@@ -297,7 +317,7 @@ void RdpBackend::Start(const RdpConnectOptions& options, FrameCallback onFrame, 
 }
 
 void RdpBackend::RunLoop(RdpConnectOptions options, FrameCallback onFrame, DisplayStatusCallback onStatus,
-                          CertificateVerifyCallback onCertificateVerify) {
+                          CertificateVerifyCallback onCertificateVerify, DesktopCallback onDesktop) {
   // Callbacks are gated on stopRequested_ so nothing reaches the view or JS
   // after Stop(). Only the first failure is reported: FreeRDP's
   // PostDisconnect would otherwise replace a specific "connection lost"
@@ -316,8 +336,12 @@ void RdpBackend::RunLoop(RdpConnectOptions options, FrameCallback onFrame, Displ
     if (!stopRequested_.load() && onFrame) onFrame(bgra, w, h);
   };
   CertificateVerifyCallback certVerify = [this, onCertificateVerify = std::move(onCertificateVerify)](
-                                             const std::string& fingerprint) {
-    if (!stopRequested_.load() && onCertificateVerify) onCertificateVerify(fingerprint);
+                                             const std::string& fingerprint, uint32_t promptId) {
+    if (!stopRequested_.load() && onCertificateVerify) onCertificateVerify(fingerprint, promptId);
+  };
+  DesktopCallback desktop = [this, onDesktop = std::move(onDesktop)](int w, int h, DesktopOutcome outcome,
+                                                                     const DesktopSize& requested) {
+    if (!stopRequested_.load() && onDesktop) onDesktop(w, h, outcome, requested);
   };
 
   if (stopRequested_.load()) return;
@@ -344,8 +368,7 @@ void RdpBackend::RunLoop(RdpConnectOptions options, FrameCallback onFrame, Displ
   instance->VerifyChangedCertificateEx = NexusVerifyChangedCertificateEx;
   // Drives loading the "disp" dynamic virtual channel (see NexusPreConnect's
   // FreeRDP_SupportDisplayControl=TRUE) — without this, FreeRDP never wires
-  // up drdynvc/disp at all, and RequestResize's DispClientContext stays null
-  // forever. This is the same generic, non-X11/SDL-specific client-common
+  // up drdynvc/disp at all, and no server could ever be resized. This is the same generic, non-X11/SDL-specific client-common
   // hook freerdp_client_load_channels/freerdp_client_load_addins is built
   // for (see native/nexus-display-host/README.md).
   instance->LoadChannels = freerdp_client_load_channels;
@@ -370,6 +393,13 @@ void RdpBackend::RunLoop(RdpConnectOptions options, FrameCallback onFrame, Displ
   freerdp_settings_set_string(settings, FreeRDP_Username, options.username.c_str());
   freerdp_settings_set_string(settings, FreeRDP_Password, options.password.c_str());
   if (!options.domain.empty()) freerdp_settings_set_string(settings, FreeRDP_Domain, options.domain.c_str());
+  // The desktop starts at the right size instead of FreeRDP's 1024x768 default.
+  if (options.desktop.width > 0 && options.desktop.height > 0) {
+    freerdp_settings_set_uint32(settings, FreeRDP_DesktopWidth, static_cast<UINT32>(options.desktop.width));
+    freerdp_settings_set_uint32(settings, FreeRDP_DesktopHeight, static_cast<UINT32>(options.desktop.height));
+    freerdp_settings_set_uint32(settings, FreeRDP_DesktopScaleFactor, static_cast<UINT32>(options.desktop.scalePercent));
+    freerdp_settings_set_uint32(settings, FreeRDP_DeviceScaleFactor, DeviceScaleFactor(options.desktop.scalePercent));
+  }
 
   // Publish the instance so Stop() can abort it. Checking stopRequested_
   // under the same lock Stop() sets it under means either Stop() sees the
@@ -404,6 +434,9 @@ void RdpBackend::RunLoop(RdpConnectOptions options, FrameCallback onFrame, Displ
 
   // onStatus(true, "") already fired from NexusPostConnect.
   SetInputAccepted(true);
+  rdpGdi* gdi = instance->context->gdi;
+  ResizeController resize(options.desktop, gdi ? gdi->width : 0, gdi ? gdi->height : 0,
+                          ResizeController::Clock::now());
 
   HANDLE handles[MAXIMUM_WAIT_OBJECTS];
   while (!stopRequested_.load()) {
@@ -424,9 +457,8 @@ void RdpBackend::RunLoop(RdpConnectOptions options, FrameCallback onFrame, Displ
     ResetEvent(static_cast<HANDLE>(inputEvent_));
     DrainInput(instance);
     // The 100ms wait timeout above (not just real socket activity) is what
-    // gives this a steady cadence to debounce against, even during a rapid
-    // run of RequestResize calls from window-drag resizing.
-    MaybeApplyPendingResize(instance);
+    // gives this a steady cadence to debounce and time out against.
+    PollResize(instance, resize, desktop);
     if (!freerdp_check_event_handles(instance->context)) {
       UINT32 errorCode = freerdp_get_last_error(instance->context);
       if (errorCode != FREERDP_ERROR_SUCCESS) {
@@ -443,77 +475,105 @@ void RdpBackend::RunLoop(RdpConnectOptions options, FrameCallback onFrame, Displ
   release();
 }
 
-void RdpBackend::RequestResize(int width, int height) {
-  // Just records the request — the worker (the only thread allowed to touch
-  // the `freerdp*` instance) applies it via MaybeApplyPendingResize. Ignore
-  // zero/negative sizes (a hidden or collapsed pane) rather than asking the
-  // server for its minimum desktop size.
-  if (width <= 0 || height <= 0) return;
-  pendingWidth_.store(width);
-  pendingHeight_.store(height);
-  resizePending_.store(true);
+void RdpBackend::RequestResize(const DesktopSize& desktop) {
+  if (desktop.width <= 0 || desktop.height <= 0) return;
+  std::lock_guard<std::mutex> lock(desktopMutex_);
+  requestedDesktop_ = desktop;
 }
 
-void RdpBackend::MaybeApplyPendingResize(void* freerdpInstance) {
-  if (!resizePending_.load()) return;
+void RdpBackend::SetDispChannel(void* disp) {
+  std::lock_guard<std::mutex> lock(dispMutex_);
+  disp_ = disp;
+  if (disp) dispChannel_++;
+  dispReady_ = false;
+  dispMaxArea_ = 0;
+}
 
-  constexpr auto kMinResizeInterval = std::chrono::milliseconds(300);
-  auto now = std::chrono::steady_clock::now();
-  if (now - lastResizeSentAt_ < kMinResizeInterval) return;  // try again next loop tick
+void RdpBackend::SetDispReady(uint64_t maxArea) {
+  std::lock_guard<std::mutex> lock(dispMutex_);
+  dispReady_ = disp_ != nullptr;
+  dispMaxArea_ = maxArea;
+}
 
-  int width = pendingWidth_.load();
-  int height = pendingHeight_.load();
-  resizePending_.store(false);
-  lastResizeSentAt_ = now;
+void RdpBackend::PollResize(void* freerdpInstance, ResizeController& controller, const DesktopCallback& onDesktop) {
+  auto now = ResizeController::Clock::now();
+  {
+    std::lock_guard<std::mutex> lock(desktopMutex_);
+    controller.Request(requestedDesktop_, now);
+  }
+  {
+    std::lock_guard<std::mutex> lock(dispMutex_);
+    controller.SetChannel(dispReady_ ? dispChannel_ : 0, dispMaxArea_, now);
+  }
+  // What is actually being drawn, rather than what the settings say.
+  rdpGdi* gdi = reinterpret_cast<freerdp*>(freerdpInstance)->context->gdi;
+  if (gdi) controller.SetActual(gdi->width, gdi->height);
 
-  auto* instance = reinterpret_cast<freerdp*>(freerdpInstance);
-  auto* ctx = Ctx(instance->context);
-  // Null until the server (a) supports MS-RDPEDISP and (b) has finished
-  // negotiating the "disp" dynamic virtual channel (see NexusChannelConnected)
-  // — silently a no-op otherwise.
-  if (!ctx->disp || !ctx->disp->SendMonitorLayout) return;
+  ResizeController::Step step = controller.Poll(now);
+  // A failed send is left in flight: it's reported as not applied when it times out.
+  if (step.send) SendMonitorLayout(*step.send);
+  if (step.report) {
+    onDesktop(step.report->width, step.report->height, step.report->outcome, step.report->requested);
+  }
+}
 
-  width = std::clamp(width, static_cast<int>(DISPLAY_CONTROL_MIN_MONITOR_WIDTH),
-                     static_cast<int>(DISPLAY_CONTROL_MAX_MONITOR_WIDTH));
-  height = std::clamp(height, static_cast<int>(DISPLAY_CONTROL_MIN_MONITOR_HEIGHT),
-                      static_cast<int>(DISPLAY_CONTROL_MAX_MONITOR_HEIGHT));
-
-  // Also update local settings so a future fresh connect (e.g. after a
-  // dropped connection) starts at the last-requested size.
-  freerdp_settings_set_uint32(instance->context->settings, FreeRDP_DesktopWidth, static_cast<UINT32>(width));
-  freerdp_settings_set_uint32(instance->context->settings, FreeRDP_DesktopHeight, static_cast<UINT32>(height));
-
+// Deliberately doesn't write the size to FreeRDP_DesktopWidth/Height: FreeRDP
+// compares those with the size the server comes back with to decide whether to
+// call DesktopResize, so writing them first would leave the framebuffer at
+// the old size whenever the server grants exactly what was asked.
+bool RdpBackend::SendMonitorLayout(const DesktopSize& desktop) {
   // Single-monitor layout — matches FreeRDP's own X11/SDL/Wayland clients'
   // single-monitor resize path (see client/X11/xf_disp.c's xf_disp_sendResize).
   // PhysicalWidth/Height (in mm) are cosmetic/advisory to the server, derived
-  // the same way: assuming ~75 DPI.
+  // the same way: assuming ~75 DPI (per 100% of scale).
+  double dpi = 75.0 * desktop.scalePercent / 100.0;
   DISPLAY_CONTROL_MONITOR_LAYOUT layout{};
   layout.Flags = DISPLAY_CONTROL_MONITOR_PRIMARY;
   layout.Left = 0;
   layout.Top = 0;
-  layout.Width = static_cast<UINT32>(width);
-  layout.Height = static_cast<UINT32>(height);
+  layout.Width = static_cast<UINT32>(desktop.width);
+  layout.Height = static_cast<UINT32>(desktop.height);
   layout.Orientation = 0;  // ORIENTATION_LANDSCAPE
-  layout.DesktopScaleFactor = 100;
-  layout.DeviceScaleFactor = 100;
-  layout.PhysicalWidth = static_cast<UINT32>(std::lround(width / 75.0 * 25.4));
-  layout.PhysicalHeight = static_cast<UINT32>(std::lround(height / 75.0 * 25.4));
+  layout.DesktopScaleFactor = static_cast<UINT32>(desktop.scalePercent);
+  layout.DeviceScaleFactor = DeviceScaleFactor(desktop.scalePercent);
+  layout.PhysicalWidth = static_cast<UINT32>(std::lround(desktop.width / dpi * 25.4));
+  layout.PhysicalHeight = static_cast<UINT32>(std::lround(desktop.height / dpi * 25.4));
 
-  ctx->disp->SendMonitorLayout(ctx->disp, 1, &layout);
+  std::lock_guard<std::mutex> lock(dispMutex_);
+  auto* disp = static_cast<DispClientContext*>(disp_);
+  if (!disp || !dispReady_ || !disp->SendMonitorLayout) return false;
+  return disp->SendMonitorLayout(disp, 1, &layout) == CHANNEL_RC_OK;
 }
 
 void RdpBackend::SetInputAccepted(bool accepted) {
   std::lock_guard<std::mutex> lock(inputMutex_);
   inputAccepted_ = accepted;
-  if (!accepted) inputQueue_.clear();
+  if (!accepted) {
+    inputQueue_.clear();
+  } else if (focused_) {
+    InputEvent e;
+    e.kind = InputEvent::Kind::Focus;
+    e.capsLock = capsLock_;
+    inputQueue_.push_back(e);
+  }
 }
 
 void RdpBackend::EnqueueInput(const InputEvent& event) {
   if (stopRequested_.load()) return;
   {
     std::lock_guard<std::mutex> lock(inputMutex_);
-    if (!inputAccepted_ || inputQueue_.size() >= kMaxQueuedInput) return;
-    inputQueue_.push_back(event);
+    if (!inputAccepted_) return;
+    // Only the latest position matters in a run of moves, so a slow link
+    // doesn't leave the remote pointer trailing behind.
+    if (event.kind == InputEvent::Kind::Pointer && !inputQueue_.empty() &&
+        inputQueue_.back().kind == InputEvent::Kind::Pointer && inputQueue_.back().buttonMask == event.buttonMask &&
+        inputQueue_.size() > 1 && inputQueue_[inputQueue_.size() - 2].kind == InputEvent::Kind::Pointer &&
+        inputQueue_[inputQueue_.size() - 2].buttonMask == event.buttonMask) {
+      inputQueue_.back() = event;
+    } else {
+      if (inputQueue_.size() >= kMaxQueuedInput) return;
+      inputQueue_.push_back(event);
+    }
   }
   SetEvent(static_cast<HANDLE>(inputEvent_));
 }
@@ -527,20 +587,49 @@ void RdpBackend::DrainInput(void* freerdpInstance) {
   if (batch.empty()) return;
   auto* instance = reinterpret_cast<freerdp*>(freerdpInstance);
   rdpInput* input = instance->context->input;
+  // An event queued just before the desktop shrank may lie outside it now.
+  rdpGdi* gdi = instance->context->gdi;
+  int maxX = std::clamp(gdi ? gdi->width - 1 : UINT16_MAX, 0, static_cast<int>(UINT16_MAX));
+  int maxY = std::clamp(gdi ? gdi->height - 1 : UINT16_MAX, 0, static_cast<int>(UINT16_MAX));
+  constexpr struct {
+    int mask;
+    UINT16 flag;
+  } kButtons[] = {{1, PTR_FLAGS_BUTTON1}, {2, PTR_FLAGS_BUTTON2}, {4, PTR_FLAGS_BUTTON3}};
+
   for (const InputEvent& e : batch) {
     if (stopRequested_.load()) return;
-    if (e.kind == InputEvent::Kind::Pointer) {
-      UINT16 x = static_cast<UINT16>(std::max(0, e.x));
-      UINT16 y = static_cast<UINT16>(std::max(0, e.y));
-      bool wasDown = (lastButtonMask_ & 1) != 0;
-      bool isDown = (e.buttonMask & 1) != 0;
-      UINT16 flags = PTR_FLAGS_MOVE;
-      if (isDown && !wasDown) flags = PTR_FLAGS_DOWN | PTR_FLAGS_BUTTON1;
-      else if (!isDown && wasDown) flags = PTR_FLAGS_BUTTON1;  // button release
-      lastButtonMask_ = e.buttonMask;
-      freerdp_input_send_mouse_event(input, flags, x, y);
-    } else {
-      freerdp_input_send_keyboard_event_ex(input, e.down ? TRUE : FALSE, FALSE, e.scancode);
+    UINT16 x = static_cast<UINT16>(std::clamp(e.x, 0, maxX));
+    UINT16 y = static_cast<UINT16>(std::clamp(e.y, 0, maxY));
+    switch (e.kind) {
+      case InputEvent::Kind::Pointer: {
+        int changed = e.buttonMask ^ lastButtonMask_;
+        lastButtonMask_ = e.buttonMask;
+        if (!changed) freerdp_input_send_mouse_event(input, PTR_FLAGS_MOVE, x, y);
+        for (const auto& button : kButtons) {
+          if (!(changed & button.mask)) continue;
+          UINT16 down = (e.buttonMask & button.mask) ? PTR_FLAGS_DOWN : 0;
+          freerdp_input_send_mouse_event(input, static_cast<UINT16>(down | button.flag), x, y);
+        }
+        break;
+      }
+      case InputEvent::Kind::Wheel: {
+        UINT16 axis = e.horizontal ? PTR_FLAGS_HWHEEL : PTR_FLAGS_WHEEL;
+        for (int left = e.delta; left != 0;) {
+          int step = std::clamp(left, -kWheelNotch, kWheelNotch);
+          left -= step;
+          // The rotation is a 9-bit two's complement number; its sign bit is PTR_FLAGS_WHEEL_NEGATIVE.
+          freerdp_input_send_mouse_event(input, static_cast<UINT16>(axis | (step & 0x1FF)), x, y);
+        }
+        break;
+      }
+      case InputEvent::Kind::Key:
+        freerdp_input_send_keyboard_event_ex(input, e.down ? TRUE : FALSE, FALSE, e.scancode);
+        break;
+      case InputEvent::Kind::Focus:
+        // Mac keypads have no Num Lock: they always type digits.
+        freerdp_input_send_focus_in_event(
+            input, static_cast<UINT16>(KBD_SYNC_NUM_LOCK | (e.capsLock ? KBD_SYNC_CAPS_LOCK : 0)));
+        break;
     }
   }
 }
@@ -554,11 +643,34 @@ void RdpBackend::SendPointerEvent(int x, int y, int buttonMask) {
   EnqueueInput(e);
 }
 
-void RdpBackend::SendKeyEvent(uint32_t scancode, bool down) {
+void RdpBackend::SendWheelEvent(int x, int y, int delta, bool horizontal) {
+  if (delta == 0) return;
+  InputEvent e;
+  e.kind = InputEvent::Kind::Wheel;
+  e.x = x;
+  e.y = y;
+  e.delta = delta;
+  e.horizontal = horizontal;
+  EnqueueInput(e);
+}
+
+void RdpBackend::SendKeyEvent(uint16_t keyCode, bool down) {
   InputEvent e;
   e.kind = InputEvent::Kind::Key;
-  e.scancode = MAKE_RDP_SCANCODE(scancode & 0xFF, FALSE);
+  e.scancode = ScancodeForMacKey(keyCode);
   e.down = down;
+  if (e.scancode != 0) EnqueueInput(e);
+}
+
+void RdpBackend::SendFocusIn(bool capsLock) {
+  {
+    std::lock_guard<std::mutex> lock(inputMutex_);
+    focused_ = true;
+    capsLock_ = capsLock;
+  }
+  InputEvent e;
+  e.kind = InputEvent::Kind::Focus;
+  e.capsLock = capsLock;
   EnqueueInput(e);
 }
 
@@ -576,36 +688,22 @@ void RdpBackend::SendCtrlAltDel() {
   }
 }
 
-bool RdpBackend::AwaitCertificateTrust() {
-  std::unique_lock<std::mutex> lock(certMutex_);
-  if (stopRequested_.load()) return false;
-  certDecisionPending_ = true;
-  certDecisionReady_ = false;
-  // stopRequested_ is part of the predicate: Stop() can land before this
-  // wait starts (no decision will ever come) and still wakes it.
-  certCv_.wait(lock, [this] { return certDecisionReady_ || stopRequested_.load(); });
-  certDecisionPending_ = false;
-  return certDecisionReady_ && certTrusted_ && !stopRequested_.load();
+bool RdpBackend::VerifyCertificate(const std::string& fingerprint, const CertificateVerifyCallback& ask) {
+  uint32_t promptId = trustGate_.Open();
+  if (promptId == 0) return false;  // stopped
+  ask(fingerprint, promptId);
+  return trustGate_.Await(promptId);
 }
 
-void RdpBackend::ResolveCertificateTrust(bool trusted) {
-  std::lock_guard<std::mutex> lock(certMutex_);
-  if (!certDecisionPending_) return;  // nothing waiting — stale/duplicate call, ignore
-  certTrusted_ = trusted;
-  certDecisionReady_ = true;
-  certCv_.notify_all();
+bool RdpBackend::ResolveCertificateTrust(uint32_t promptId, bool trusted) {
+  return trustGate_.Resolve(promptId, trusted);
 }
 
 void RdpBackend::Stop() {
   if (stopRequested_.exchange(true)) return;
 
-  // Wake a certificate wait. Taking certMutex_ after setting the flag means
-  // the waiter is either about to check the predicate (and sees the flag) or
-  // already waiting (and gets the notify) — no lost wake-up.
-  {
-    std::lock_guard<std::mutex> lock(certMutex_);
-  }
-  certCv_.notify_all();
+  // Reject a certificate prompt that is waiting, and any that would follow.
+  trustGate_.Close();
 
   // Cancel an in-progress freerdp_connect() (DNS/TCP/TLS waits honour the
   // abort event) or make the event loop's next check fail. Under

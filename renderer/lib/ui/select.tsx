@@ -20,7 +20,7 @@ export const SelectTrigger = React.forwardRef<HTMLButtonElement, SelectTriggerPr
       className={cn(
         "inline-flex items-center justify-between gap-1.5 rounded-medium border border-field bg-transparent text-left",
         focusRing,
-        "focus-visible:border-accent data-[placeholder]:text-tertiary disabled:opacity-50",
+        "focus-visible:border-focus data-[placeholder]:text-tertiary disabled:opacity-50",
         "aria-[invalid=true]:border-support-red",
         variant === "filled" && "bg-control border-field/70",
         size === "small" ? "h-7 px-2 text-xs" : "h-8 px-2.5 text-sm",
@@ -43,10 +43,7 @@ export function SelectContent({ children, className, ...props }: React.Component
   return (
     <Rx.Portal>
       <Rx.Content
-        className={cn(
-          "z-50 overflow-hidden rounded-medium border border-field bg-popover shadow-lg",
-          className,
-        )}
+        className={cn("z-50 overflow-hidden rounded-medium border border-field bg-popover shadow-lg", className)}
         {...props}
       >
         <Rx.Viewport className="p-1">{children}</Rx.Viewport>
@@ -62,7 +59,7 @@ export const SelectItem = React.forwardRef<HTMLDivElement, React.ComponentPropsW
       className={cn(
         "relative flex cursor-default select-none items-center rounded-[5px] py-1 pl-6 pr-2 text-sm outline-none",
         // Mac menus highlight the item under the pointer or keyboard in the accent colour.
-        "data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground",
+        "data-[highlighted]:bg-accent-fill data-[highlighted]:text-accent-foreground",
         "data-[disabled]:opacity-50 data-[disabled]:pointer-events-none",
         className,
       )}

@@ -11,6 +11,7 @@
  */
 import type { ConnectionProfileDTO, SessionInfo } from "@shared/ipc-contract";
 import { errorMessage } from "@shared/error-message";
+import { originAddress } from "@shared/transfer-origin";
 import { parseToolTab } from "@renderer/tools/tool-tabs";
 import { zoomedFontSize } from "@renderer/workspace/terminal/terminal-zoom";
 import { ipc } from "./ipc";
@@ -20,16 +21,19 @@ import { closeOpenSessions, getOpenSessions, insertOpenSessionAfter, replaceOpen
 import {
   closeSessionPrompt,
   closeTabsPrompt,
+  discardDocumentsPrompt,
   disconnectSessionPrompt,
   reconnectSessionPrompt,
   sessionLabel,
 } from "./close-confirmation";
-import { confirmLiveClose, promptForPassword } from "./session-prompts";
-import { canReopen, needsPasswordPrompt } from "./reconnect-policy";
+import { editorDocuments } from "./editor-documents";
+import { confirmDiscard, confirmLiveClose, promptForPassword } from "./session-prompts";
+import { canReopen, documentsOnReconnect, needsPasswordPrompt } from "./reconnect-policy";
 import { otherTabs, tabsToTheRight } from "./tab-navigation";
 import { describeConnectFailure } from "./connect-error";
 import { getPreferences, updatePreferences } from "./preferences";
 import { toast } from "./ui";
+import { moveTransfers } from "./use-transfers";
 
 /** A failed reconnect or duplicate, in words fit for a toast or the disconnected banner. */
 export class SessionOpenError extends Error {
@@ -41,6 +45,9 @@ export class SessionOpenError extends Error {
     this.name = "SessionOpenError";
   }
 }
+
+/** The saved connection now leads somewhere else, and the tab has documents from where it led before. */
+export class ServerChangedError extends SessionOpenError {}
 
 /** Thrown by a non-interactive reconnect that would have to ask for a password. */
 export const NEEDS_PASSWORD = "A password is needed to reconnect.";
@@ -76,16 +83,21 @@ async function disposeSession(sessionId: string): Promise<void> {
 
 /**
  * Closes tabs (sessions disconnect, tools just close). Asks first when any is a live session and
- * Settings › Sessions › Confirm before closing live sessions is on. Resolves false if cancelled.
+ * Settings › Sessions › Confirm before closing live sessions is on, and always when files in the
+ * editor have unsaved changes. Resolves false if cancelled.
  */
 export async function closeTabs(ids: readonly string[], { confirm = true } = {}): Promise<boolean> {
   if (ids.length === 0) return true;
   const live = ids.filter(isLiveSessionTab).map((id) => getSession(id)!);
-  if (confirm && live.length > 0) {
+  const unsaved = editorDocuments.dirtyIn(ids);
+  if (unsaved.length > 0) {
+    if (!(await confirmDiscard(discardDocumentsPrompt(unsaved.map((d) => d.name))))) return false;
+  } else if (confirm && live.length > 0) {
     const prompt = ids.length === 1 ? closeSessionPrompt(live[0]) : closeTabsPrompt(live, ids.length);
     if (!(await confirmLiveClose(prompt))) return false;
   }
   closeOpenSessions(ids);
+  for (const id of ids) editorDocuments.discardSession(id);
   await Promise.all(ids.filter((id) => !parseToolTab(id)).map(disposeSession));
   return true;
 }
@@ -148,7 +160,36 @@ async function doReconnect(sessionId: string, confirm: boolean, interactive: boo
     void ipc.session.disconnect({ sessionId: info.sessionId }).catch(() => {});
     return null;
   }
+  // Decided from the session that was opened, not the profile, and with nothing awaited before the swap.
+  const unsaved = editorDocuments.dirtyIn([sessionId]).length;
+  const open = editorDocuments.forSession(sessionId).documents.length;
+  const documents = documentsOnReconnect(old, info, { open, unsaved });
+  if (documents === "refuse") {
+    void ipc.session.disconnect({ sessionId: info.sessionId }).catch(() => {});
+    const server = `${originAddress(old)}${old.port ? `:${old.port}` : ""}`;
+    if (unsaved === 0) {
+      throw new ServerChangedError(
+        `This connection no longer gives access to files, and ${open === 1 ? "a file" : `${open} files`} from ${server} ${open === 1 ? "is" : "are"} still open.`,
+        "Close them in the editor, or set the connection back, then reconnect.",
+      );
+    }
+    throw new ServerChangedError(
+      `This connection was changed since ${unsaved === 1 ? "a file" : `${unsaved} files`} with unsaved changes came from ${server}.`,
+      "Set the connection back to that server to save them, or close them, then reconnect.",
+    );
+  }
   setSession(info);
+  if (documents === "move") {
+    editorDocuments.moveSession(sessionId, info.sessionId);
+  } else {
+    editorDocuments.discardSession(sessionId);
+    if (open > 0) {
+      toast.info(`Closed ${open === 1 ? "a file" : `${open} files`} from ${originAddress(old)}`, {
+        description: "This connection now goes to a different server or account. Nothing was unsaved.",
+      });
+    }
+  }
+  moveTransfers(sessionId, info.sessionId);
   replaceOpenSession(sessionId, info.sessionId);
   disconnectedByUser.delete(sessionId);
   void ipc.session.disconnect({ sessionId }).catch(() => {});
@@ -224,10 +265,21 @@ async function openInNewWindow(sessionId: string): Promise<void> {
   await window.nexusAPI.ipc.invoke("window:openSessionWindow", { sessionId });
 }
 
-/** Moves a session tab into its own window (the new window takes the session over). */
+/**
+ * Moves a session tab into its own window (the new window takes the session over). Editor
+ * documents stay behind in this window's memory, so unsaved ones have to be dealt with first.
+ */
 export async function popOutSession(sessionId: string): Promise<void> {
+  const blocked = () => {
+    if (editorDocuments.dirtyIn([sessionId]).length === 0) return false;
+    toast.error("Save or close your edited files before moving this session to a new window.");
+    return true;
+  };
+  if (blocked()) return;
   try {
     await openInNewWindow(sessionId);
+    if (blocked()) return; // edited while the window was opening: keep this tab too
+    editorDocuments.discardSession(sessionId);
     closeOpenSessions([sessionId]);
   } catch (err) {
     toast.error(`Couldn't open a new window: ${errorMessage(err)}`);

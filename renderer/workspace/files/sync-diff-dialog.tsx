@@ -14,7 +14,7 @@ import {
 } from "@codemirror/view";
 import { syntaxHighlighting } from "@codemirror/language";
 import { MergeView } from "@codemirror/merge";
-import { languageExtension, nexusHighlightStyle, editorTheme } from "./quick-edit-dialog";
+import { languageExtension, nexusHighlightStyle, editorTheme } from "../editor/editor-theme";
 
 interface SyncDiffDialogProps {
   sessionId: string;

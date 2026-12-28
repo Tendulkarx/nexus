@@ -8,6 +8,7 @@
  * window.nexusAPI.ipc.invoke). event↓ = backend→renderer via webContents.send
  * (subscribe with ipc.on). event↑ = renderer→backend via ipc.send (ipcMain.on).
  */
+import type { DesktopProblem, DisplayResolution } from "./display-resolution";
 import type { PreferencesPatch } from "./preferences";
 import type { MacroStep } from "./macros";
 
@@ -130,7 +131,11 @@ export interface LocalRoots {
 }
 
 export type TransferDirection = "upload" | "download";
-export type TransferStatus = "queued" | "active" | "done" | "error" | "canceled";
+/**
+ * "paused": interrupted before it finished (connection closed, app quit). "conflict": a retry found the
+ * source or destination isn't as it was, and waits for the user. Neither is running; both can be retried.
+ */
+export type TransferStatus = "queued" | "active" | "paused" | "conflict" | "done" | "error" | "canceled";
 
 // ── Connections (invoke) ──────────────────────────────────────────────────
 
@@ -299,6 +304,9 @@ export interface SessionInfo {
   protocol: Protocol | "local";
   host: string;
   username: string;
+  /** File sessions: the server's port and "host:port" of the SSH jump host, so a retry can tell it's the same server. */
+  port?: number;
+  jumpHost?: string | null;
   /** Empty string for display (rdp) and terminal (mosh) sessions — neither has a filesystem. */
   homeDir: string;
   /** true when this protocol supports an interactive shell (sftp/ssh/mosh). */
@@ -349,19 +357,41 @@ export interface DisplayBounds {
   height: number;
 }
 
-// display:connect  { sessionId, bounds } → OkResult   (creates + attaches the native child view, starts the RDP session)
-// display:resize   { sessionId, bounds } → OkResult   (repositions/resizes the native child view — called on every ResizeObserver tick)
+// display:connect  { sessionId, bounds, resolution?, restart? } → OkResult   (creates + attaches the native child view, starts the RDP session)
+// display:resize   { sessionId, bounds } → OkResult   (repositions/resizes the native child view — called on every ResizeObserver
+//   tick; the remote desktop follows, debounced, when the resolution is one of the "fit" ones)
+// display:setResolution { sessionId, resolution } → OkResult   (changes the remote desktop size; see display:desktop for what came of it)
+// display:desktop↓ { sessionId, resolution, width, height, problem }  (backend→renderer: the session's resolution choice, the
+//   size the server is really showing, and why that isn't the one asked for)
 // display:disconnect { sessionId }       → OkResult   (tears down the native view + session)
 // display:status↓ { sessionId, state, message? }  (backend→renderer: "connecting" | "connected" | "error" | "closed")
-// display:trustPrompt↓ { sessionId, fingerprint, changed, previousFingerprint }  (backend→renderer: the RDP server's
+// display:trustPrompt↓ { sessionId, promptId, fingerprint, changed, previousFingerprint }  (backend→renderer: the RDP server's
 //   TLS certificate needs a trust decision — first time seen, or changed since a previously trusted connection —
 //   and the native connect handshake is blocked waiting on display:trustDecision. See main/services/known-hosts-store.ts,
 //   the same trust-on-first-use model as SSH host keys.)
-// display:trustDecision { sessionId, trusted } → OkResult   (renderer→backend: the user's answer to display:trustPrompt)
+// display:trustDecision { sessionId, promptId, trusted } → OkResult   (renderer→backend: the user's answer to the
+//   display:trustPrompt with that promptId; ignored if that prompt is no longer the one waiting, e.g. after a reconnect)
 
 export interface DisplayConnectRequest {
   sessionId: string;
   bounds: DisplayBounds;
+  /** Used the first time a session connects; after that it keeps its own (display:setResolution), across reconnects and windows. */
+  resolution?: DisplayResolution;
+  /** Reconnect: ends any connection this session has and starts a new one, instead of taking over the running one. */
+  restart?: boolean;
+}
+export interface DisplaySetResolutionRequest {
+  sessionId: string;
+  resolution: DisplayResolution;
+}
+export interface DisplayDesktopEvent {
+  sessionId: string;
+  resolution: DisplayResolution;
+  /** Null until connected. */
+  width: number | null;
+  height: number | null;
+  /** Null while the size is as asked for, or a change is still under way. */
+  problem: DesktopProblem | null;
 }
 export interface DisplayResizeRequest {
   sessionId: string;
@@ -378,6 +408,8 @@ export interface DisplayStatusEvent {
 }
 export interface DisplayTrustPromptEvent {
   sessionId: string;
+  /** Names this prompt of this connection attempt; send it back with the answer. */
+  promptId: string;
   fingerprint: string;
   /** True if a different fingerprint was previously trusted for this host:port — the MITM-warning case. */
   changed: boolean;
@@ -385,9 +417,10 @@ export interface DisplayTrustPromptEvent {
 }
 export interface DisplayTrustDecisionRequest {
   sessionId: string;
+  promptId: string;
   trusted: boolean;
 }
-// display:setVisible { sessionId, visible } → OkResult   (shows/hides the native view without touching the connection —
+// display:setVisible { sessionId, visible, focus? } → OkResult   (shows/hides the native view without touching the connection —
 //   hidden while a DOM overlay is open, the tab is out of view, or the pane shows its own status panel; ignored from a
 //   window that doesn't currently hold the view)
 // display:detach { sessionId } → OkResult   (the pane unmounted: takes the view out of the asking window, keeps the
@@ -398,6 +431,8 @@ export interface DisplayTrustDecisionRequest {
 export interface DisplaySetVisibleRequest {
   sessionId: string;
   visible: boolean;
+  /** Give the shown view the keyboard. */
+  focus?: boolean;
 }
 export interface DisplayDetachRequest {
   sessionId: string;
@@ -492,14 +527,61 @@ export interface EditErrorEvent {
   message: string;
 }
 
-// edit:quickSave { sessionId, path, content } → OkResult
-//   Writes `content` to a temp file and uploads it via the session's putFile —
-//   the save path for the in-app quick editor (small text files only; see
-//   ReadFileResult.isBinary / .truncated, used to gate the quick editor UI).
+// edit:quickOpen { sessionId, path } → EditQuickOpenResult
+//   Reads a small text file for the in-app editor, with the version a later
+//   save is checked against (see main/services/remote-version.ts).
+export interface EditQuickOpenRequest {
+  sessionId: string;
+  path: string;
+}
+export type EditUnsupportedReason = "binary" | "too-large" | "encoding";
+export type EditQuickOpenResult =
+  | { status: "ok"; text: string; version: string }
+  /** Can't be edited in the app without damaging it; the external editor can. */
+  | { status: "unsupported"; reason: EditUnsupportedReason };
+
+export interface EditConflict {
+  /** "unverified": the server's copy couldn't be read, so nothing is known about it. */
+  reason: "changed" | "missing" | "unverified";
+  /** What's on the server now, or null when that couldn't be pinned down. */
+  currentVersion: string | null;
+  /** The server's error, for "unverified". */
+  detail?: string;
+}
+
+// edit:quickSave { sessionId, path, content, expectedVersion, overwriteUnverified? } → EditQuickSaveResult
+//   Uploads `content` only if the remote file is still `expectedVersion`. To
+//   overwrite after a conflict the user confirmed, send the conflict's
+//   currentVersion (a further change then conflicts again), or
+//   overwriteUnverified when it had none.
 export interface EditQuickSaveRequest {
   sessionId: string;
   path: string;
   content: string;
+  expectedVersion: string;
+  overwriteUnverified?: boolean;
+}
+export type EditQuickSaveResult =
+  | { status: "saved"; version: string }
+  | { status: "conflict"; conflict: EditConflict };
+
+// edit:unsavedCount { count } → OkResult
+//   How many of this window's editor documents have unsaved changes, for the quit warning. Also sent once
+//   as the window loads, so main knows it has an editor.
+export interface EditUnsavedCountRequest {
+  count: number;
+}
+
+// edit:hold (event) { id, held } — quitting: while held, the window's editor takes no changes, so nothing can be
+//   typed that the quit question didn't cover. The window answers a hold with edit:held { id, count } → OkResult,
+//   `count` being its unsaved documents now that they can't change. { held: false } means the quit was cancelled.
+export interface EditHoldEvent {
+  id: number;
+  held: boolean;
+}
+export interface EditHeldRequest {
+  id: number;
+  count: number;
 }
 
 // ── Remote search / grep (invoke — sftp/ssh sessions only) ─────────────────
@@ -576,15 +658,28 @@ export interface RemotePlacesRecentsResult {
 // transfer:upload   { sessionId, localPath, remotePath } → { transferId }
 // transfer:download { sessionId, remotePath, localPath } → { transferId }
 // transfer:cancel   { transferId }                        → OkResult
+/** What a file looked like when it was last checked. mtime is epoch ms, 0 when the server doesn't say. */
+export interface TransferFileStamp {
+  size: number;
+  mtime: number;
+  isDir: boolean;
+}
 export interface TransferUploadRequest {
   sessionId: string;
   localPath: string;
   remotePath: string;
+  /**
+   * The destination as the user last saw it (from transfer:checkConflicts), null if nothing was there. The
+   * transfer stops with a conflict if it finds something else. Omit when it wasn't checked.
+   */
+  expectedDestination?: TransferFileStamp | null;
 }
 export interface TransferDownloadRequest {
   sessionId: string;
   remotePath: string;
   localPath: string;
+  /** As for uploads. */
+  expectedDestination?: TransferFileStamp | null;
 }
 export interface TransferCancelRequest {
   transferId: string;
@@ -606,15 +701,77 @@ export interface TransferItem {
   total: number;
   bytesPerSec: number;
   error?: string;
+  /** Folder transfers: the files of one folder share a groupId. */
+  groupId?: string;
+  groupName?: string;
+  /** The server it runs against, kept so it can be retried once its session has gone. */
+  origin?: TransferOrigin;
+  /** Set while status is "conflict". */
+  conflict?: TransferRetryConflict;
+}
+
+/** Which server a transfer belongs to. No credentials: retrying reconnects through the saved profile. */
+export interface TransferOrigin {
+  profileId: string | null;
+  name: string;
+  protocol: Protocol;
+  host: string;
+  port: number | null;
+  username: string;
+  jumpHost: string | null;
+}
+
+export type TransferConflictReason =
+  /** Something is at the destination, and it was never checked before (e.g. the transfer hadn't started). */
+  | "destination-exists"
+  | "destination-changed"
+  /** The server wouldn't say what's there. */
+  | "destination-unverified"
+  | "source-changed";
+
+export interface TransferRetryConflict {
+  reason: TransferConflictReason;
+  /** As found just now; null when unknown or absent. */
+  source: TransferFileStamp | null;
+  destination: TransferFileStamp | null;
+}
+
+// transfer:list    ()                                     → TransferItem[]
+//   Everything main still knows about: queued, running, paused, failed and cancelled transfers of every session,
+//   including those restored (as "paused") from the last run. Finished ones aren't kept.
+// transfer:retry   { transferIds, sessionId, resolution? } → TransferRetryResult
+//   Queues failed, paused, cancelled or conflicting transfers again on an open session to the same server. They start
+//   from the beginning. Source and destination are checked against what they were first; a difference stops the
+//   transfer as "conflict". `resolution` answers the conflict last reported, and covers only that state of the files.
+// transfer:dismiss { transferIds }                        → OkResult
+//   Forgets transfers that aren't queued or running.
+// transfer:reveal  { localPath }                          → OkResult
+//   Shows a downloaded file in Finder (its folder, if the file has gone).
+export type TransferResolution = "replace" | "keepBoth";
+export interface TransferRetryRequest {
+  transferIds: string[];
+  sessionId: string;
+  resolution?: TransferResolution;
+}
+export interface TransferRetryResult {
+  failed: { transferId: string; message: string }[];
+}
+export interface TransferDismissRequest {
+  transferIds: string[];
+}
+export interface TransferRevealRequest {
+  localPath: string;
 }
 
 // event↓ transfer:progress { transferId, transferred, total, bytesPerSec }
 // event↓ transfer:done     { transferId }
-// event↓ transfer:error    { transferId, message }
+// event↓ transfer:error    { transferId, message, status?, conflict? }
+//   The transfer stopped without finishing: failed, or as `status` says.
 // event↓ transfer:queued   TransferItem
-//   Emitted when a transfer is queued by something other than the renderer's
-//   own upload/download call (currently: sync execution) so the transfer
-//   queue panel can track it from the start like any other transfer.
+//   A new transfer, whoever started it, so every window can list it.
+// event↓ transfer:updated  TransferItem
+//   A transfer was queued again (retry): replaces what the window knew, possibly under another sessionId.
+// event↓ transfer:removed  { transferIds }
 // event↓ transfer:active   { transferId }
 //   Main queues transfers (bounded concurrency per session), so upload/download
 //   resolve while the transfer may still be waiting. This fires when it leaves
@@ -634,6 +791,12 @@ export interface TransferDoneEvent {
 export interface TransferErrorEvent {
   transferId: string;
   message: string;
+  /** Defaults to "error". */
+  status?: "error" | "canceled" | "paused" | "conflict";
+  conflict?: TransferRetryConflict;
+}
+export interface TransferRemovedEvent {
+  transferIds: string[];
 }
 
 // transfer:checkConflicts { sessionId, direction, items: { source, target }[] } → TransferCheckConflictsResult
@@ -674,6 +837,11 @@ export interface TransferFolderRequest {
   sessionId: string;
   localPath: string;
   remotePath: string;
+  /**
+   * The user agreed to replace what's in the destination folder. Covers the files there when it's queued; any other
+   * file found at a destination, then or later, stops that transfer as a conflict.
+   */
+  replaceExisting: boolean;
 }
 export interface TransferFolderSkipped {
   path: string;
@@ -702,9 +870,12 @@ export type SyncMode = "upload" | "download" | "two-way";
  * "conflict" only ever appears in two-way mode: without a stored "last
  * synced" baseline there's no reliable way to tell whether just one side
  * changed or both did, so any both-sides-differ case is surfaced for the
- * user to resolve by hand rather than silently picking a winner.
+ * user to resolve (SyncResolution) rather than silently picking a winner.
  */
 export type SyncActionType = "upload" | "download" | "delete-local" | "delete-remote" | "conflict";
+
+/** What to do about a "conflict": keep the local copy (upload it), keep the remote copy (download it), or neither. */
+export type SyncResolution = "local" | "remote" | "skip";
 
 export interface SyncPlanEntry {
   /** posix-relative path from the sync root, e.g. "sub/dir/file.txt" */
@@ -721,6 +892,17 @@ export interface SyncPlanEntry {
    * cap as the quick editor — see isDiffEligible in sync-manager.ts.
    */
   canDiff: boolean;
+  /**
+   * Each side as it was when compared; null when nothing was there. sync:execute runs the entry only while both
+   * sides still look like this. mtime 0 means the server gave no usable time.
+   */
+  local: TransferFileStamp | null;
+  remote: TransferFileStamp | null;
+}
+
+/** A reviewed entry. `resolution` only means something on a "conflict"; without one the conflict is skipped. */
+export interface SyncReviewedEntry extends SyncPlanEntry {
+  resolution?: SyncResolution;
 }
 
 // sync:plan    { sessionId, localRoot, remoteRoot, mode, deleteOrphans }        → SyncPlanResult
@@ -736,22 +918,29 @@ export interface SyncPlanRequest {
 }
 export interface SyncPlanResult {
   entries: SyncPlanEntry[];
+  /** Local-only files a mirroring download left out of the plan: over FTP, not being listed doesn't mean not there. */
+  keptLocal?: number;
 }
 
 export interface SyncExecuteRequest {
   sessionId: string;
   localRoot: string;
   remoteRoot: string;
-  /** The plan entries the user confirmed — "conflict" entries are never executed. */
-  entries: SyncPlanEntry[];
+  /** The whole reviewed plan, skipped conflicts included, so the result accounts for every entry. */
+  entries: SyncReviewedEntry[];
   /** Chosen by the renderer so it can stop this run with sync:cancel. Optional. */
   syncId?: string;
 }
 export interface SyncExecuteResult {
+  /** Entries that were attempted, including the failed ones. */
   completed: number;
+  /** Entries that were to be attempted: all but the conflicts the user skipped. */
   total: number;
-  failed: Array<{ relPath: string; message: string }>;
-  /** True when sync:cancel stopped the run; entries never started count neither as completed nor failed. */
+  /** `stale`: a side no longer matched what was reviewed, or that couldn't be checked, so it wasn't replaced. */
+  failed: Array<{ relPath: string; message: string; stale?: boolean }>;
+  /** Not carried out: conflicts left alone, and entries a stopped run didn't get to. */
+  skipped: Array<{ relPath: string; reason: "chosen" | "stopped" }>;
+  /** True when sync:cancel stopped the run. */
   canceled?: boolean;
 }
 
@@ -1432,7 +1621,11 @@ export const IPC = {
     open: "edit:open",
     saved: "edit:saved",
     error: "edit:error",
+    quickOpen: "edit:quickOpen",
     quickSave: "edit:quickSave",
+    unsavedCount: "edit:unsavedCount",
+    hold: "edit:hold",
+    held: "edit:held",
   },
   remotePlaces: {
     listBookmarks: "remotePlaces:listBookmarks",
@@ -1453,6 +1646,12 @@ export const IPC = {
     checkConflicts: "transfer:checkConflicts",
     uploadFolder: "transfer:uploadFolder",
     downloadFolder: "transfer:downloadFolder",
+    list: "transfer:list",
+    retry: "transfer:retry",
+    dismiss: "transfer:dismiss",
+    reveal: "transfer:reveal",
+    updated: "transfer:updated",
+    removed: "transfer:removed",
   },
   sync: {
     plan: "sync:plan",
@@ -1486,6 +1685,8 @@ export const IPC = {
     setVisible: "display:setVisible",
     detach: "display:detach",
     sendCtrlAltDel: "display:sendCtrlAltDel",
+    setResolution: "display:setResolution",
+    desktop: "display:desktop",
   },
   sessionImport: {
     parseIni: "sessionImport:parseIni",

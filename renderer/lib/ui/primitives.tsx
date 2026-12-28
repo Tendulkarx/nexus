@@ -44,7 +44,7 @@ export function Text({ as: As = "span", variant, color, truncate, className, ...
 
 /** The one keyboard-focus ring every interactive primitive uses (accent at 50%). */
 export const focusRing =
-  "outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 focus-visible:ring-offset-0";
+  "outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus focus-visible:ring-offset-0";
 
 // ── Badge ────────────────────────────────────────────────────────────────
 
@@ -102,7 +102,7 @@ const buttonVariants = cva(
   {
     variants: {
       variant: {
-        accent: "bg-accent text-accent-foreground hover:bg-accent/90",
+        accent: "bg-accent-fill text-accent-foreground hover:bg-accent-fill/90",
         filled: "bg-control hover:bg-control/80 text-primary",
         glass: "bg-white/10 hover:bg-white/20 text-primary backdrop-blur",
         transparent: "hover:bg-control-subtle text-primary",
@@ -142,7 +142,7 @@ Button.displayName = "Button";
 /** Shared look of text fields (Input, Textarea): border, focus ring, invalid state. */
 const fieldClasses = cn(
   "w-full rounded-medium border border-field bg-transparent outline-none transition-colors",
-  "focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-accent/50",
+  "focus-visible:border-focus focus-visible:ring-2 focus-visible:ring-focus",
   "aria-[invalid=true]:border-support-red aria-[invalid=true]:focus-visible:ring-support-red/40",
   "placeholder:text-tertiary disabled:opacity-50",
 );
@@ -206,7 +206,7 @@ export const Checkbox = React.forwardRef<HTMLButtonElement, React.ComponentProps
       className={cn(
         "flex size-4 shrink-0 items-center justify-center rounded-[4px] border border-field transition-colors",
         focusRing,
-        "data-[state=checked]:border-accent data-[state=checked]:bg-accent",
+        "data-[state=checked]:border-accent-fill data-[state=checked]:bg-accent-fill",
         "disabled:opacity-50",
         className,
       )}

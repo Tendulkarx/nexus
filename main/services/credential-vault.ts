@@ -7,16 +7,16 @@ import { safeStorage } from "electron";
 import { logger } from "../logger.js";
 
 export class CredentialVault {
-  private availability: boolean | null = null;
+  private available = false;
 
   private async isAvailable(): Promise<boolean> {
-    if (this.availability === null) {
-      this.availability = await safeStorage.isEncryptionAvailable();
-      if (!this.availability) {
+    if (!this.available) {
+      this.available = await safeStorage.isEncryptionAvailable();
+      if (!this.available) {
         logger.warn("credential-vault", "safeStorage encryption is unavailable on this system");
       }
     }
-    return this.availability;
+    return this.available;
   }
 
   /** Encrypt a plaintext secret to a base64 string suitable for JSON storage. */

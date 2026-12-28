@@ -3,7 +3,7 @@ import { Loader2Icon, EditIcon, Trash2Icon, PlugIcon, UserIcon, KeyRoundIcon, Co
 import type { ConnectionProfileDTO } from "@shared/ipc-contract";
 import { effectiveAuthType, protocolInfo, type ProtocolColor } from "@shared/protocols";
 import { cn } from "@renderer/lib/cn";
-import { HealthDot, formatLastConnected } from "./connection-health";
+import { ReachabilityStatus, formatLastConnected } from "./connection-health";
 import { AUTH_LABEL } from "./profile-labels";
 
 interface ProfileCardProps {
@@ -85,9 +85,12 @@ export function ProfileCard({ profile, connecting, onConnect, onEdit, onDuplicat
         </div>
       )}
 
-      {/* Health */}
-      <div className="flex items-center gap-1.5">
-        <HealthDot host={profile.host} port={profile.port} />
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        {profile.protocol !== "serial" && (
+          <Text variant="small" color="tertiary">
+            <ReachabilityStatus host={profile.host} port={profile.port} />
+          </Text>
+        )}
         <Text variant="small" color="tertiary">
           Last connected: {formatLastConnected(profile.lastConnectedAt)}
         </Text>

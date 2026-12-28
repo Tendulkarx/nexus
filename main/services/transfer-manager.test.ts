@@ -29,6 +29,7 @@ function fakeSession(protocol: "sftp" | "ftp" = "sftp") {
     });
   const session = {
     info: { sessionId: "s1", protocol },
+    stat: async () => null,
     upload: vi.fn((_local: string, remote: string, onProgress: Pending["onProgress"], signal: AbortSignal) =>
       run(remote, onProgress, signal),
     ),
@@ -51,6 +52,8 @@ function setup(protocol: "sftp" | "ftp" = "sftp", sessionGone = false) {
     recordActivity: vi.fn().mockResolvedValue(undefined),
     notify: vi.fn(),
     defer: (fn) => queueMicrotask(fn),
+    stampLocal: async () => null,
+    journal: { load: async () => [], schedule: vi.fn(), flush: async () => {} },
   };
   const manager = new TransferManager(deps);
   const of = (channel: string) => events.filter((e) => e.channel === channel).map((e) => e.payload.transferId);
@@ -60,6 +63,22 @@ function setup(protocol: "sftp" | "ftp" = "sftp", sessionGone = false) {
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
 describe("TransferManager", () => {
+  it("keeps the server a batch gave it when the session is already gone", async () => {
+    const { manager } = setup("sftp", true);
+    const origin = {
+      profileId: null,
+      name: "web",
+      protocol: "sftp" as const,
+      host: "web-1",
+      port: 22,
+      username: "me",
+      jumpHost: null,
+    };
+    manager.startTracked("upload", "s1", "/l/a", "/r/a", { origin });
+    manager.startTracked("upload", "s1", "/l/b", "/r/b");
+    expect((await manager.list()).map((t) => t.origin)).toEqual([origin, undefined]);
+  });
+
   it("runs at most 3 transfers per SFTP session, FIFO, emitting transfer:active as each starts", async () => {
     const { manager, fake, of } = setup();
     const ids = [1, 2, 3, 4, 5].map((n) => manager.start("upload", "s1", `/l/${n}`, `/r/${n}`));
@@ -141,13 +160,13 @@ describe("TransferManager", () => {
     off();
   });
 
-  it("cancelAll cancels queued and active transfers", async () => {
+  it("pauseAll stops queued and active transfers without calling them cancelled", async () => {
     const { manager } = setup("ftp");
     const a = manager.startTracked("upload", "s1", "/l/a", "/r/a");
     const b = manager.startTracked("upload", "s1", "/l/b", "/r/b");
     await tick();
-    manager.cancelAll();
-    expect((await a.done).canceled).toBe(true);
-    expect((await b.done).canceled).toBe(true);
+    manager.pauseAll();
+    expect(await a.done).toMatchObject({ ok: false, canceled: false, paused: true });
+    expect(await b.done).toMatchObject({ ok: false, canceled: false, paused: true });
   });
 });

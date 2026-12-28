@@ -20,7 +20,7 @@ root.render(
       <TooltipProvider>
         <SessionWindowView />
       </TooltipProvider>
-      <Toaster />
+      <Toaster statusBar={false} />
     </QueryClientProvider>
   </React.StrictMode>,
 );

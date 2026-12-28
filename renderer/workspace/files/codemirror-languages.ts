@@ -1,7 +1,7 @@
 /**
  * CodeMirror language support loaded on demand: each language package is its
  * own chunk, fetched the first time a file of that type is opened (and cached
- * after that), so opening Quick Edit on a YAML file doesn't parse the SQL,
+ * after that), so opening a YAML file doesn't parse the SQL,
  * Python and HTML grammars too.
  *
  * lazyLanguage() still returns a synchronous Extension, so editors (and

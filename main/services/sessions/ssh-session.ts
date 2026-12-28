@@ -7,8 +7,14 @@ import * as posix from "path/posix";
 import { Client } from "ssh2";
 import SftpClient from "ssh2-sftp-client";
 
-import { BaseSession, type ProgressCallback } from "./base-session.js";
-import { sftpDownload, sftpUpload, type SftpChannel, type TransferChannels } from "./sftp-transfer.js";
+import {
+  BaseSession,
+  type BeforeReplace,
+  type BeforeSave,
+  type ProgressCallback,
+  type RemoteReader,
+} from "./base-session.js";
+import { sftpDownload, sftpStat, sftpUpload, type SftpChannel, type TransferChannels } from "./sftp-transfer.js";
 import { configureAuth, NO_SIGN_IN, type SignIn } from "./ssh-auth.js";
 import { connectViaJumpHost, pauseHandshakeTimeout, verifyHostKey } from "./ssh-connect.js";
 import { logger } from "../../logger.js";
@@ -17,7 +23,7 @@ import { appSettingsStore } from "../app-settings-store.js";
 import { attachX11Forwarding, cookieFor, findLocalDisplay, parseDisplay, type X11Forwarding } from "../x11.js";
 
 import type { ConnectionProfile } from "@shared/ipc-contract";
-import type { DirListing, FsEntry, SessionInfo } from "@shared/ipc-contract";
+import type { DirListing, FsEntry, SessionInfo, TransferFileStamp } from "@shared/ipc-contract";
 import type {
   AcceptConnection,
   ClientChannel,
@@ -178,6 +184,8 @@ export class SshSession extends BaseSession {
       protocol: profile.protocol,
       host: profile.host,
       username: profile.username,
+      port: profile.port || 22,
+      jumpHost: profile.jumpHost ? `${profile.jumpHost.host}:${profile.jumpHost.port || 22}` : null,
       homeDir: homeDir || ".",
       supportsTerminal: true,
       kind: hasFiles ? "file" : "terminal",
@@ -208,6 +216,10 @@ export class SshSession extends BaseSession {
       symlink: item.type === "l",
     }));
     return { path: remotePath, entries };
+  }
+
+  async stat(remotePath: string): Promise<TransferFileStamp | null> {
+    return sftpStat(this.transferChannels.shared(), remotePath);
   }
 
   async mkdir(remotePath: string): Promise<void> {
@@ -258,8 +270,9 @@ export class SshSession extends BaseSession {
     remotePath: string,
     onProgress: ProgressCallback,
     signal: AbortSignal,
+    beforeReplace?: BeforeReplace,
   ): Promise<void> {
-    await sftpUpload(this.transferChannels, localPath, remotePath, onProgress, signal);
+    await sftpUpload(this.transferChannels, localPath, remotePath, onProgress, signal, beforeReplace);
   }
 
   async download(
@@ -267,8 +280,9 @@ export class SshSession extends BaseSession {
     localPath: string,
     onProgress: ProgressCallback,
     signal: AbortSignal,
+    beforeReplace?: BeforeReplace,
   ): Promise<void> {
-    await sftpDownload(this.transferChannels, remotePath, localPath, onProgress, signal);
+    await sftpDownload(this.transferChannels, remotePath, localPath, onProgress, signal, beforeReplace);
   }
 
   async readFile(remotePath: string, maxBytes: number): Promise<Buffer> {
@@ -287,9 +301,15 @@ export class SshSession extends BaseSession {
     return Buffer.concat(chunks).subarray(0, maxBytes);
   }
 
-  /** Quick-edit / external-editor saves: the same atomic, permission-preserving path as an upload. */
-  async putFile(localPath: string, remotePath: string): Promise<void> {
-    await sftpUpload(this.transferChannels, localPath, remotePath, () => {}, new AbortController().signal);
+  /** Quick-edit / external-editor saves: the same staged path as an upload. */
+  async putFile(localPath: string, remotePath: string, beforeSave?: BeforeSave): Promise<void> {
+    const { signal } = new AbortController();
+    const reader: RemoteReader = {
+      readFile: (path, maxBytes) => this.readFile(path, maxBytes),
+      fetch: (path, dest) => this.download(path, dest, () => {}, signal),
+    };
+    const check = beforeSave && (() => beforeSave(reader));
+    await sftpUpload(this.transferChannels, localPath, remotePath, () => {}, signal, check);
   }
 
   /**

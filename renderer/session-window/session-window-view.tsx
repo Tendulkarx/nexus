@@ -14,8 +14,13 @@ import { Button, Text } from "@renderer/lib/ui";
 import { WorkspaceView } from "@renderer/workspace/workspace-view";
 import { getReplacement, subscribeOpenSessions } from "@renderer/lib/open-sessions-store";
 import { useTransferListingRefresh } from "@renderer/lib/use-transfer-listing-refresh";
-import { MENU_ACTIONS, MENU_ACTION_EVENT, type MenuActionEventDetail } from "@renderer/lib/menu-events";
-import { applyTerminalZoom, disconnectSession, duplicateSession, reconnectSession } from "@renderer/lib/session-actions";
+import { MENU_ACTIONS, MENU_ACTION_EVENT, dispatchSplit, type MenuActionEventDetail } from "@renderer/lib/menu-events";
+import {
+  applyTerminalZoom,
+  disconnectSession,
+  duplicateSession,
+  reconnectSession,
+} from "@renderer/lib/session-actions";
 import { SessionPromptsHost } from "@renderer/lib/session-prompts";
 
 function getSessionIdFromUrl(): string | null {
@@ -62,7 +67,7 @@ export function SessionWindowView() {
   }, [sessionId]);
 
   // Same fan-out as AppShell: menu actions become a window DOM event for feature code. The Session
-  // menu and text size act on this window's session; Duplicate opens the copy in its own window.
+  // menu, splits and text size act on this window's session; Duplicate opens the copy in its own window.
   React.useEffect(
     () =>
       window.nexusAPI.ipc.on("menu:action", (_event, raw) => {
@@ -70,6 +75,10 @@ export function SessionWindowView() {
         window.dispatchEvent(new CustomEvent<MenuActionEventDetail>(MENU_ACTION_EVENT, { detail: { action } }));
         const id = sessionIdRef.current;
         switch (action) {
+          case MENU_ACTIONS.splitRight:
+          case MENU_ACTIONS.splitDown:
+            dispatchSplit(action);
+            break;
           case MENU_ACTIONS.zoomIn:
           case MENU_ACTIONS.zoomOut:
           case MENU_ACTIONS.zoomReset:
@@ -116,7 +125,7 @@ export function SessionWindowView() {
   }
 
   return (
-    <div className="h-full relative">
+    <div className="h-full bg-shell px-1.5 pb-1.5" data-vibrant-sidebar="">
       <WorkspaceView sessionId={sessionId} />
       <SessionPromptsHost />
     </div>

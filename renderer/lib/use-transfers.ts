@@ -5,13 +5,14 @@
  * that transfer (the queue panel and the header badge), never the file panes
  * or terminals of the session tab around them.
  *
- * Actions (startUpload, startDownload, startFolderTransfer, retryTransfer,
- * cancelTransfer, clearCompleted) are plain module functions: stable
- * identities, safe to pass to memoised panes.
+ * Actions (startUpload, startDownload, startFolderTransfer, cancelTransfer,
+ * clearCompleted) are plain module functions: stable identities, safe to pass
+ * to memoised panes. Retrying lives in transfer-recovery.ts, since it may have
+ * to reconnect first.
  */
 import * as React from "react";
 import { ipc } from "@renderer/lib/ipc";
-import type { TransferDirection, TransferFolderResult, TransferItem } from "@shared/ipc-contract";
+import type { TransferDirection, TransferFileStamp, TransferFolderResult, TransferItem } from "@shared/ipc-contract";
 import {
   EMPTY_TRANSFER_STATE,
   countPending,
@@ -27,18 +28,15 @@ const listeners = new Set<() => void>();
 const finishedListeners = new Set<(item: TransferItem) => void>();
 const addedListeners = new Set<(item: QueueItem) => void>();
 /**
- * Folder-group tags for files main hasn't announced yet (transfer:queued
- * arriving after uploadFolder's reply). Applied on add; bounded.
+ * Events for transfers we haven't added yet (an upload() reply racing its own
+ * transfer:active/done, or main's list still on its way), oldest first.
+ * Replayed once the transfer is added; bounded so stray ids from other
+ * windows' transfers can't pile up.
  */
-const pendingGroups = new Map<string, { groupId: string; groupName: string }>();
-const MAX_PENDING_GROUPS = 20_000;
-/**
- * Status events for transfers we haven't added yet (an upload() reply racing
- * its own transfer:active/done). Replayed on add; bounded so stray ids from
- * other windows' transfers can't pile up.
- */
-const early = new Map<string, TransferAction>();
+const early = new Map<string, TransferAction[]>();
 const MAX_EARLY = 64;
+/** Main's list has been asked for. Its answer may be older than events that beat it here, so none of those is dropped. */
+let listing = false;
 let started = false;
 
 function emit() {
@@ -50,34 +48,72 @@ function itemIn(s: TransferState, transferId: string): TransferItem | undefined 
   return sessionId === undefined ? undefined : s.sessions.get(sessionId)?.get(transferId);
 }
 
+function trimEarly() {
+  if (listing) return;
+  for (const id of early.keys()) {
+    if (early.size <= MAX_EARLY) return;
+    early.delete(id);
+  }
+}
+
 function rememberEarly(transferId: string, action: TransferAction) {
+  const before = early.get(transferId) ?? [];
+  // Only the latest progress counts.
+  const kept = action.type === "progress" ? before.filter((a) => a.type !== "progress") : before;
   early.delete(transferId);
-  early.set(transferId, action);
-  if (early.size > MAX_EARLY) early.delete(early.keys().next().value as string);
+  early.set(transferId, [...kept, action]);
+  trimEarly();
+}
+
+/** Keeps what `action` says about transfers that aren't here yet. */
+function noteEarly(action: TransferAction) {
+  switch (action.type) {
+    case "active":
+    case "progress":
+    case "done":
+    case "error":
+      if (!state.owners.has(action.transferId)) rememberEarly(action.transferId, action);
+      return;
+    case "update":
+      early.delete(action.item.transferId); // queued afresh: earlier events were about the last attempt
+      return;
+    case "remove":
+      // Even known ones: a list made before the removal would bring them back.
+      if (listing) for (const id of action.transferIds) rememberEarly(id, { type: "remove", transferIds: [id] });
+      return;
+  }
+}
+
+function replayEarly(transferId: string) {
+  const actions = early.get(transferId);
+  if (!actions) return;
+  early.delete(transferId);
+  for (const action of actions) {
+    // Main's list can already be further along than a progress event sent before it.
+    if (action.type === "progress" && action.transferred < (itemIn(state, transferId)?.transferred ?? 0)) continue;
+    dispatch(action);
+  }
+}
+
+/** Main's answer to transfer:list, then whatever happened to those transfers while it was on its way. */
+function addListed(items: readonly QueueItem[]) {
+  dispatch({ type: "addMany", items });
+  listing = false;
+  for (const id of [...early.keys()]) if (state.owners.has(id)) replayEarly(id);
+  trimEarly();
 }
 
 function dispatch(action: TransferAction): void {
+  noteEarly(action);
   const prev = state;
   const next = transfersReducer(prev, action);
-  if (next === prev) {
-    if (
-      (action.type === "active" || action.type === "done" || action.type === "error") &&
-      !prev.owners.has(action.transferId)
-    ) {
-      rememberEarly(action.transferId, action);
-    }
-    return;
-  }
+  if (next === prev) return;
   state = next;
   emit();
 
   if (action.type === "add") {
     for (const l of addedListeners) l(action.item);
-    const pending = early.get(action.item.transferId);
-    if (pending) {
-      early.delete(action.item.transferId);
-      dispatch(pending);
-    }
+    replayEarly(action.item.transferId);
   } else if (action.type === "done" || action.type === "error" || action.type === "cancel") {
     const item = itemIn(next, action.transferId) ?? itemIn(prev, action.transferId);
     if (item) for (const l of finishedListeners) l(item);
@@ -87,17 +123,25 @@ function dispatch(action: TransferAction): void {
 function start() {
   if (started) return;
   started = true;
-  ipc.transfer.onQueued((item) => {
-    const group = pendingGroups.get(item.transferId);
-    if (group) pendingGroups.delete(item.transferId);
-    dispatch({ type: "add", item: group ? { ...item, ...group } : item });
-  });
+  ipc.transfer.onQueued((item) => dispatch({ type: "add", item }));
+  ipc.transfer.onUpdated((item) => dispatch({ type: "update", item }));
+  ipc.transfer.onRemoved(({ transferIds }) => dispatch({ type: "remove", transferIds }));
   ipc.transfer.onActive(({ transferId }) => dispatch({ type: "active", transferId }));
   ipc.transfer.onProgress(({ transferId, transferred, total, bytesPerSec }) =>
     dispatch({ type: "progress", transferId, transferred, total, bytesPerSec }),
   );
   ipc.transfer.onDone(({ transferId }) => dispatch({ type: "done", transferId }));
-  ipc.transfer.onError(({ transferId, message }) => dispatch({ type: "error", transferId, message }));
+  ipc.transfer.onError((event) => dispatch({ type: "error", ...event }));
+  // Those from before this window opened, and those interrupted in the last run.
+  listing = true;
+  void ipc.transfer
+    .list()
+    .then(addListed)
+    .catch((err: unknown) => {
+      listing = false;
+      trimEarly();
+      console.error("Couldn't list transfers", err);
+    });
 }
 
 function subscribe(listener: () => void): () => void {
@@ -131,6 +175,25 @@ export function useActiveTransferCount(sessionId: string): number {
   return React.useSyncExternalStore(subscribe, () => countPending(state.sessions.get(sessionId)));
 }
 
+let everyTransfer: { of: TransferState; items: QueueItem[] } = { of: state, items: EMPTY };
+
+function allItems(): QueueItem[] {
+  if (everyTransfer.of !== state) {
+    everyTransfer = { of: state, items: Array.from(state.sessions.values()).flatMap((items) => asArray(items)) };
+  }
+  return everyTransfer.items;
+}
+
+/** Every transfer of every session and window. Re-renders on each progress tick. */
+export function useAllTransfers(): QueueItem[] {
+  return React.useSyncExternalStore(subscribe, allItems);
+}
+
+/** A string derived from every transfer; re-renders only when it changes (the status bar). */
+export function useTransfersText(describe: (items: readonly QueueItem[]) => string): string {
+  return React.useSyncExternalStore(subscribe, () => describe(allItems()));
+}
+
 /** Called with each transfer that finished, failed or was cancelled (see use-transfer-listing-refresh.ts). */
 export function onTransferFinished(listener: (item: TransferItem) => void): () => void {
   start();
@@ -152,6 +215,8 @@ export interface StartTransferParams {
   localPath: string;
   remotePath: string;
   name: string;
+  /** The destination as shown to the user before starting: null for nothing there. */
+  expectedDestination: TransferFileStamp | null;
 }
 
 function queuedItem(
@@ -180,6 +245,7 @@ export async function startUpload(params: StartTransferParams): Promise<string> 
     sessionId: params.sessionId,
     localPath: params.localPath,
     remotePath: params.remotePath,
+    expectedDestination: params.expectedDestination,
   });
   dispatch({ type: "add", item: queuedItem(transferId, "upload", params) });
   return transferId;
@@ -191,6 +257,7 @@ export async function startDownload(params: StartTransferParams): Promise<string
     sessionId: params.sessionId,
     remotePath: params.remotePath,
     localPath: params.localPath,
+    expectedDestination: params.expectedDestination,
   });
   dispatch({ type: "add", item: queuedItem(transferId, "download", params) });
   return transferId;
@@ -202,37 +269,15 @@ export interface StartFolderTransferParams {
   /** The source folder and the destination folder itself (not its parent), as main expects. */
   localPath: string;
   remotePath: string;
-  /** Heading for the group in the queue. */
-  name: string;
+  /** The user was shown that the destination folder exists and chose to replace what's in it. */
+  replaceExisting: boolean;
 }
 
-/** Copies a whole folder; each file arrives as its own queued transfer, tagged with the group. */
+/** Copies a whole folder; each file arrives as its own queued transfer, tagged with the folder it belongs to. */
 export async function startFolderTransfer(params: StartFolderTransferParams): Promise<TransferFolderResult> {
   start();
-  const request = { sessionId: params.sessionId, localPath: params.localPath, remotePath: params.remotePath };
-  const result =
-    params.direction === "upload"
-      ? await ipc.transfer.uploadFolder(request)
-      : await ipc.transfer.downloadFolder(request);
-  const group = { groupId: result.groupId, groupName: params.name };
-  dispatch({ type: "group", ...group, transferIds: result.transferIds });
-  for (const id of result.transferIds) {
-    if (state.owners.has(id)) continue;
-    pendingGroups.set(id, group);
-    if (pendingGroups.size > MAX_PENDING_GROUPS) pendingGroups.delete(pendingGroups.keys().next().value as string);
-  }
-  return result;
-}
-
-/** Starts a failed or cancelled transfer again (same source and target) and drops the old entry. */
-export async function retryTransfer(item: QueueItem): Promise<string> {
-  const params = { sessionId: item.sessionId, localPath: item.localPath, remotePath: item.remotePath, name: item.name };
-  const transferId = item.direction === "upload" ? await startUpload(params) : await startDownload(params);
-  if (item.groupId && item.groupName) {
-    dispatch({ type: "group", groupId: item.groupId, groupName: item.groupName, transferIds: [transferId] });
-  }
-  dispatch({ type: "remove", transferId: item.transferId });
-  return transferId;
+  const { direction, ...request } = params;
+  return direction === "upload" ? ipc.transfer.uploadFolder(request) : ipc.transfer.downloadFolder(request);
 }
 
 export async function cancelTransfer(transferId: string): Promise<void> {
@@ -240,7 +285,25 @@ export async function cancelTransfer(transferId: string): Promise<void> {
   dispatch({ type: "cancel", transferId });
 }
 
-/** Drops finished and cancelled transfers from a session's queue; failures stay. */
-export function clearCompleted(sessionId: string): void {
-  dispatch({ type: "clearCompleted", sessionId });
+/** Drops finished and cancelled transfers, of one session or all; ones that need attention stay. */
+export function clearCompleted(sessionId?: string): void {
+  const sessionIds = sessionId === undefined ? [...state.sessions.keys()] : [sessionId];
+  const canceled = sessionIds
+    .flatMap((id) => asArray(state.sessions.get(id)))
+    .filter((item) => item.status === "canceled")
+    .map((item) => item.transferId);
+  for (const id of sessionIds) dispatch({ type: "clearCompleted", sessionId: id });
+  // Main keeps cancelled ones for a retry; finished ones it has already forgotten.
+  void dismissTransfers(canceled);
+}
+
+/** Removes stopped transfers from the list for good, here and in main. */
+export async function dismissTransfers(transferIds: readonly string[]): Promise<void> {
+  if (transferIds.length === 0) return;
+  await ipc.transfer.dismiss({ transferIds: [...transferIds] });
+}
+
+/** Keeps a tab's transfers with it when a reconnect in place changes its session id. */
+export function moveTransfers(from: string, to: string): void {
+  dispatch({ type: "moveSession", from, to });
 }

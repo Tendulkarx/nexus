@@ -4,11 +4,10 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { Button, Input, AlertDialog, Text, toast } from "@renderer/lib/ui";
 import {
   AlertCircleIcon,
-  ArrowDownIcon,
-  ArrowUpIcon,
   EyeIcon,
   EyeOffIcon,
   FolderIcon,
+  FolderInputIcon,
   FolderPlusIcon,
   Loader2Icon,
   RefreshCwIcon,
@@ -16,6 +15,8 @@ import {
   StarIcon,
   UnplugIcon,
   XIcon,
+  LaptopIcon,
+  ServerIcon,
 } from "lucide-react";
 import { ipc } from "@renderer/lib/ipc";
 import { usePersistedState } from "@renderer/lib/hooks";
@@ -26,6 +27,7 @@ import type { FsEntry, SessionInfo } from "@shared/ipc-contract";
 import { cn } from "@renderer/lib/cn";
 import { Breadcrumbs } from "./breadcrumbs";
 import { FilePreview } from "./file-preview";
+import { openInEditor } from "@renderer/lib/editor-documents";
 import { SearchDialog } from "./search-dialog";
 import { FileListHeader, FileRow, ROW_HEIGHT, rowId } from "./file-row";
 import { indexByPath, normalizeSort, sortEntries, toggleSort, visibleEntries, type SortKey } from "./file-sort";
@@ -46,17 +48,19 @@ import {
 import { useFileSelection } from "./use-file-selection";
 import { deleteConfirmation, deleteReport, type DeleteFailure } from "./delete-text";
 import { parentPath, resolveGoToPath } from "./last-folders";
+import { folderName } from "@renderer/workspace/transfer-queue/transfer-destination";
 import { registerPane, type PaneMenuAction } from "./pane-registry";
 import { PaneDialog, PaneDialogClose } from "./pane-dialog";
 import { canReconnect, reconnectSession } from "./reconnect";
 import { joinPath, type TransferSource } from "./transfer-plan";
 
 // CodeMirror and its languages load only when someone opens Quick Edit.
-const QuickEditDialog = React.lazy(() => import("./quick-edit-dialog").then((m) => ({ default: m.QuickEditDialog })));
 
 const SEARCHABLE_PROTOCOLS: SessionInfo["protocol"][] = ["sftp", "ssh"];
 
 /** Rows rendered beyond the visible ones, so fast scrolling doesn't show gaps. */
+/** Quick Edit on a selection opens at most this many files at once. */
+const MAX_QUICK_EDIT = 20;
 const OVERSCAN = 12;
 /** The list's vertical padding in px; the ".." row sits inside it. */
 const LIST_PADDING = 4;
@@ -164,6 +168,8 @@ interface FilePaneProps {
   hostLabel?: string;
   /** Sends entries of this pane to the other side (Upload / Download). Absent: no transfer actions. */
   onTransfer?: (items: TransferSource[]) => void;
+  /** The folder onTransfer sends to, given while its own pane is hidden so the menu can name it. */
+  transferFolder?: string;
   /** Entries dropped here from the other side (or Finder, on the remote pane), to transfer into this folder. */
   onReceive?: (items: TransferSource[]) => void;
   onSyncFolder?: (entry: FsEntry) => void;
@@ -191,6 +197,7 @@ export const FilePane = React.memo(function FilePane({
   profileId,
   hostLabel,
   onTransfer,
+  transferFolder,
   onReceive,
   onSyncFolder,
   onSwitchPane,
@@ -217,7 +224,6 @@ export const FilePane = React.memo(function FilePane({
   const [isDragOver, setIsDragOver] = React.useState(false);
   const [listHasFocus, setListHasFocus] = React.useState(false);
   const [previewEntry, setPreviewEntry] = React.useState<FsEntry | null>(null);
-  const [quickEditEntry, setQuickEditEntry] = React.useState<FsEntry | null>(null);
   const [showSearch, setShowSearch] = React.useState(false);
   const rootRef = React.useRef<HTMLDivElement>(null);
   const scrollRef = React.useRef<HTMLDivElement>(null);
@@ -641,7 +647,8 @@ export const FilePane = React.memo(function FilePane({
     const active = sel.selected.has(entry.path) ? selectedEntries() : [entry];
     update((s) => contextClickRow(s, entry.path));
     const multi = active.length > 1;
-    const transferLabel = isRemote ? "Download" : "Upload";
+    const transferTo = transferFolder ? ` to “${folderName(transferFolder)}”` : "";
+    const transferLabel = `${isRemote ? "Download" : "Upload"}${transferTo}`;
     const deleteLabel = mode === "local" ? "Move to Bin" : "Delete";
 
     const CMD = {
@@ -671,6 +678,10 @@ export const FilePane = React.memo(function FilePane({
       }
       items.push({ type: "separator" });
     }
+    if (multi && isRemote && active.length <= MAX_QUICK_EDIT && active.every((e) => !e.isDir)) {
+      items.push({ label: `Quick Edit ${active.length} Files`, commandId: CMD.quickEdit });
+      items.push({ type: "separator" });
+    }
     if (onTransfer) {
       items.push({ label: multi ? `${transferLabel} ${active.length} Items` : transferLabel, commandId: CMD.transfer });
       items.push({ type: "separator" });
@@ -696,7 +707,7 @@ export const FilePane = React.memo(function FilePane({
         void handleEditExternal(entry);
         break;
       case CMD.quickEdit:
-        setQuickEditEntry(entry);
+        for (const file of active) openInEditor(sessionId, file.path);
         break;
       case CMD.transfer:
         onTransfer?.(active.map(toSource));
@@ -854,6 +865,11 @@ export const FilePane = React.memo(function FilePane({
         <Text variant="small" color="secondary">
           {filter ? `No items match “${filter}”` : "This folder is empty"}
         </Text>
+        {!filter && onReceive && (
+          <Text variant="small" color="tertiary">
+            {isRemote ? "Drop files here to upload." : "Drop files from the remote pane here to download."}
+          </Text>
+        )}
         {hiddenCount > 0 && (
           <Button variant="transparent" size="small" onClick={toggleHidden}>
             Show {hiddenCount} hidden item{hiddenCount === 1 ? "" : "s"}
@@ -909,8 +925,8 @@ export const FilePane = React.memo(function FilePane({
     <div
       ref={rootRef}
       className={cn(
-        "@container h-full flex flex-col border-r border-separator last:border-r-0 transition-colors",
-        isDragOver && "bg-accent/5 ring-2 ring-inset ring-accent/30",
+        "@container h-full flex flex-col transition-colors",
+        isDragOver && "bg-accent/5 ring-2 ring-inset ring-focus",
       )}
       onFocus={() => registration.current?.noteFocus()}
       onDragOver={handleDragOver}
@@ -918,15 +934,15 @@ export const FilePane = React.memo(function FilePane({
       onDrop={handleDrop}
     >
       {/* Header */}
-      <div className="flex items-center gap-1 px-2 py-1 border-b border-separator bg-control-subtle/20">
+      <div className="flex items-center gap-1 px-2 py-1 border-b border-separator bg-chrome">
         <div className="flex items-center gap-1 shrink-0">
           {mode === "local" ? (
-            <ArrowUpIcon className="size-3.5 text-support-green" aria-hidden="true" />
+            <LaptopIcon className="size-3.5 text-support-green" aria-hidden="true" />
           ) : (
-            <ArrowDownIcon className="size-3.5 text-support-blue" aria-hidden="true" />
+            <ServerIcon className="size-3.5 text-support-blue" aria-hidden="true" />
           )}
-          <Text variant="small-strong" color="secondary">
-            {mode === "local" ? "Local" : "Remote"}
+          <Text variant="small-strong" color="secondary" className="@xs:hidden @sm:block">
+            {mode === "local" ? "This Mac" : "Server"}
           </Text>
         </div>
         <div className="flex-1 min-w-0 mx-1">
@@ -947,7 +963,7 @@ export const FilePane = React.memo(function FilePane({
               }
             }}
             onBlur={() => setPathInput(path)}
-            className="w-full font-mono text-xs"
+            className="@max-xs:hidden w-full font-mono text-xs"
           />
         </div>
         <div className="flex items-center gap-0.5 shrink-0">
@@ -1005,8 +1021,22 @@ export const FilePane = React.memo(function FilePane({
       </div>
 
       {/* Breadcrumbs */}
-      <div className="border-b border-separator">
-        <Breadcrumbs path={path} homePath={homePath} onNavigate={onNavigate} />
+      <div className="flex items-center border-b border-separator">
+        <div className="min-w-0 flex-1">
+          <Breadcrumbs path={path} homePath={homePath} onNavigate={onNavigate} />
+        </div>
+        {/* Stands in for the path box, which has no room in a narrow pane. */}
+        <Button
+          variant="transparent"
+          size="small"
+          iconOnly
+          onClick={openGoTo}
+          aria-label="Type a folder path"
+          title="Go to Folder… (⇧⌘G)"
+          className="mr-2 shrink-0 @xs:hidden"
+        >
+          <FolderInputIcon className="size-3.5 text-secondary" />
+        </Button>
       </div>
 
       {/* Name filter (⌘F) */}
@@ -1202,28 +1232,13 @@ export const FilePane = React.memo(function FilePane({
         />
       )}
 
-      {/* Quick edit (in-app editor for small remote text files) */}
-      {quickEditEntry && (
-        <React.Suspense fallback={null}>
-          <QuickEditDialog
-            sessionId={sessionId}
-            entry={quickEditEntry}
-            onClose={() => setQuickEditEntry(null)}
-            onEditExternal={() => {
-              const entry = quickEditEntry;
-              setQuickEditEntry(null);
-              void handleEditExternal(entry);
-            }}
-          />
-        </React.Suspense>
-      )}
-
       {/* Remote content search */}
       {showSearch && (
         <SearchDialog
           sessionId={sessionId}
           rootPath={path}
           onClose={() => setShowSearch(false)}
+          onOpenMatch={(match) => openInEditor(sessionId, match.path, { line: match.line, snippet: match.snippet })}
           onNavigate={onNavigate}
         />
       )}

@@ -16,7 +16,7 @@ import { MergeView } from "@codemirror/merge";
 import { ArrowLeftRightIcon, FileIcon } from "lucide-react";
 import { Button, toast } from "@renderer/lib/ui";
 import { ipc } from "@renderer/lib/ipc";
-import { languageExtension, nexusHighlightStyle, editorTheme } from "@renderer/workspace/files/quick-edit-dialog";
+import { languageExtension, nexusHighlightStyle, editorTheme } from "@renderer/workspace/editor/editor-theme";
 import { ToolLayout } from "./tool-layout";
 
 interface Side {

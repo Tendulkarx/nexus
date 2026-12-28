@@ -6,9 +6,10 @@
  */
 import { addOpenSession, closeOpenSession } from "../lib/open-sessions-store";
 
-export type ToolId = "port-scanner" | "network-scanner" | "diff" | "folder-compare" | "homebrew" | "cron";
+export type ToolId = "port-scanner" | "network-scanner" | "diff" | "folder-compare" | "homebrew" | "cron" | "transfers";
 
 export const TOOL_IDS: readonly ToolId[] = [
+  "transfers",
   "port-scanner",
   "network-scanner",
   "diff",
@@ -18,6 +19,7 @@ export const TOOL_IDS: readonly ToolId[] = [
 ];
 
 export const TOOL_INFO: Record<ToolId, { name: string; description: string }> = {
+  transfers: { name: "Transfers", description: "Every upload and download, and any left unfinished" },
   "port-scanner": { name: "Port scanner", description: "Find open TCP ports on a host" },
   "network-scanner": { name: "Network scanner", description: "Find live hosts on a subnet" },
   diff: { name: "Diff", description: "Compare two texts or files side by side" },

@@ -10,7 +10,7 @@ negotiation, license exchange, GDI framebuffer init, live frame delivery, and
 clean teardown all confirmed working, plus live desktop-resize via the
 "disp" (MS-RDPEDISP) dynamic virtual channel — verified against the Windows
 host specifically (xrdp registers the channel listener but has never been
-observed to actually open it, so resize silently never takes effect there;
+observed to actually open it, so the pane says the session can't be resized;
 that's the server's call, not a bug here). Real follow-up work remains (see
 "Known gaps" below) — this means basic connectivity and live resize work,
 not that the backend is feature-complete.
@@ -85,8 +85,7 @@ to an `rdp` profile touches it.
   would otherwise do for us: registers the static virtual-channel lookup
   table (`freerdp_register_addin_provider`) and sets `instance->LoadChannels`,
   both needed for the "disp" (live resize) channel to load at all.
-- `src/display_types.h` — the `FrameCallback`/`DisplayStatusCallback`
-  typedefs shared between `display_session.mm` and the backend.
+- `src/display_types.h` — the callback typedefs and `DesktopSize` shared between `display_session.mm` and the backend.
 
 Threading model: each session's FreeRDP instance is created, used and freed
 only on its own detached worker thread, which holds a `shared_ptr` to the
@@ -94,22 +93,69 @@ backend so it outlives the view. Nothing on the JS/Cocoa main thread ever
 `join()`s the worker. `Stop()` sets `stopRequested_` (every condition-variable
 wait checks it), calls `freerdp_abort_connect_context` under `instanceMutex_`,
 and wakes the event loop. Input, resize and stop reach the worker through
-locked state plus a wake-up event; the view holds a `shared_ptr` input sink
+locked state plus a wake-up event; certificate answers go through
+`src/trust_gate.h`, where each prompt has an id that only its own answer carries; the view holds a `shared_ptr` input sink
 that `Disconnect()` clears synchronously, so late input can't touch freed
 memory. Status and certificate callbacks reach JS through
 `Napi::ThreadSafeFunction` (`JsBridge` in `addon.mm`), released when the
 session is destroyed. Frames never go to JS: the worker keeps the latest frame
 and schedules at most one main-queue paint at a time.
 
+## Size, scaling and input
+
+- `renderer/shared/display-resolution.ts` turns the user's choice, the pane's
+  bounds and the display's scale factor into a desktop size. The addon gets that
+  size with every bounds update and rejects one outside the protocol's limits
+  (200 to 8192, even width).
+- The size goes into the connection settings, so any server starts at the right
+  one. Changes to a running session go through the "disp" channel, and
+  `src/resize_controller.h` decides when: once the size has settled for 250 ms,
+  one request at a time, and not before the channel is ready.
+- Every request is answered through `onDesktop` with the size the server is
+  really showing and an outcome: `applied`, `unsupported` (no channel within 5 s
+  of connecting, or of losing it), `notApplied` (still another size after 5 s) or `tooLarge`. The
+  pane shows a notice for the last three. A channel that comes up later still gets
+  the latest size, and a request cut off by a channel closing is sent again on the
+  next one.
+- **Don't write `FreeRDP_DesktopWidth/Height` before sending a resize.** FreeRDP
+  compares them with the size the server comes back with to decide whether to
+  call `DesktopResize`; if they already match, the framebuffer keeps its old size.
+- `src/view_geometry.h` centres the frame at its own aspect ratio, and drawing
+  and pointer mapping share the one rectangle. A frame that fills the pane to
+  within two pixels is drawn unscaled.
+- `src/input_state.h` tracks held keys. They and any held mouse button are
+  released when the view loses the keyboard, is hidden or is moved.
+
+These headers and `src/trust_gate.h` have no Cocoa or FreeRDP in them.
+`test/native_logic_test.cpp` tests them, and `npm run test` builds and runs it
+(`main/services/native-logic.test.ts`; skipped without a C++ compiler).
+
+**What has been checked for this part:** the backend, the real `NSView` and the
+built addon under Electron, against a throwaway loopback server made from
+FreeRDP's own server API (start size, resize, a server without the channel, one
+that ignores it, scancodes, buttons, wheel, focus, teardown). Not yet checked
+against a real Windows or xrdp host, nor by eye on a Retina display.
+
+The certificate prompt ids and the late or replaced channel handling came after
+that run. They are covered by the pure tests and the addon builds with them, but
+they still need a real host:
+
+- Reconnect while a certificate prompt is open, then answer the new prompt.
+- On Windows, change the resolution before signing in: it should apply once the
+  "disp" channel opens, even if the pane first said the server can't resize.
+- Change the resolution several times during sign-in: the last choice should win.
+
 ## Known gaps / real follow-up work
 
-- **Input mapping is minimal.** Mouse position/left-button and basic
-  ASCII-range keyboard forward correctly; modifier keys (Cmd/Opt/Ctrl held
-  down), scroll wheel, and non-ASCII keysyms are not mapped yet.
-- **No HiDPI/Retina scaling pass** — frames are blitted 1:1; a Retina display
-  showing a lower-resolution remote framebuffer will look soft. Real fix is
-  scaling the CALayer's `contentsScale` deliberately rather than leaving it
-  implicit.
+- **⌘ isn't forwarded.** It stays with macOS and Nexus, so there is no Windows
+  key and ⌘C doesn't become Ctrl+C. Keys are sent as physical scancodes, so the
+  remote session's own keyboard layout decides the character.
+- **One monitor, preset sizes.** The view shows a single desktop, so
+  multi-monitor isn't offered, and neither are custom sizes.
+- **UI scale can't be confirmed.** "Fit to window (Retina)" asks for the
+  display's scale factor along with the size, but the protocol has no reply for
+  scale. A server that ignores it shows a sharp desktop with a very small UI.
+- **Remote pointer shapes aren't drawn**; the Mac arrow is shown throughout.
 - **Only the "disp"/"drdynvc" virtual channels are built** (see
   `scripts/build-freerdp.sh`'s explicit per-channel flags) — no clipboard
   redirection, drive/printer redirection, or audio. Every other
@@ -130,7 +176,7 @@ and schedules at most one main-queue paint at a time.
 - **Auth is password-only.** NLA/TLS credentials work; smart-card and Azure
   AD auth don't — out of scope for now.
 - **Server certificates are verified via trust-on-first-use** (`instance->VerifyCertificateEx`,
-  see `NexusVerifyCertificateEx`/`RdpBackend::AwaitCertificateTrust` in
+  see `NexusVerifyCertificateEx`/`RdpBackend::VerifyCertificate` in
   `rdp_backend.mm`), mirroring the SSH host-key verification Nexus already
   does elsewhere (`main/services/known-hosts-store.ts`, now keyed by
   `protocol:host:port` so SSH and RDP fingerprints share one store). The

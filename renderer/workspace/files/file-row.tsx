@@ -80,13 +80,13 @@ export const FileRow = React.memo(function FileRow({
       style={{ transform: `translateY(${top}px)`, height: ROW_HEIGHT }}
       className={cn(
         "absolute left-0 right-0 top-0 flex items-center gap-3 px-3 text-xs text-primary cursor-default select-none",
-        selected ? (listHasFocus ? "bg-accent/25" : "bg-control") : "hover:bg-control-subtle",
+        selected ? (listHasFocus ? "bg-focus/30" : "bg-control") : "hover:bg-control-subtle",
         focused && listHasFocus && "outline-2 -outline-offset-2 outline-accent rounded-[4px]",
       )}
     >
       <div className={cn("flex items-center gap-2 flex-1 min-w-0", hidden && "opacity-60")}>
         {entry.isDir ? (
-          <FolderIcon className="size-4 shrink-0 text-support-yellow" aria-hidden="true" />
+          <FolderIcon className="size-4 shrink-0 text-support-blue" aria-hidden="true" />
         ) : entry.symlink ? (
           <LinkIcon className="size-4 shrink-0 text-tertiary" aria-hidden="true" />
         ) : (

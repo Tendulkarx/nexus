@@ -1,7 +1,9 @@
 import * as React from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Loader2Icon } from "lucide-react";
-import { PanelGroup, Panel } from "@renderer/lib/ui";
+import { ResizeHandle } from "@renderer/lib/ui";
+import { cn } from "@renderer/lib/cn";
+import { resetPanelSize, setPanelSize, usePanelSize } from "@renderer/lib/panel-sizes";
 import type { FsEntry, SessionInfo } from "@shared/ipc-contract";
 import { ipc } from "@renderer/lib/ipc";
 import { useRemoteCwd } from "@renderer/lib/remote-cwd-store";
@@ -14,6 +16,9 @@ const SyncDialog = React.lazy(() => import("./sync-dialog").then((m) => ({ defau
 
 interface DualPaneViewProps {
   session: SessionInfo;
+  /** Which sides are on screen. The other one stays mounted, keeping its folder and selection. */
+  showLocal: boolean;
+  showRemote: boolean;
 }
 
 /**
@@ -25,7 +30,7 @@ interface DualPaneViewProps {
  * stable, so neither pane re-renders for the other's navigation or for
  * transfer progress. Tab in a list moves to the other pane.
  */
-export const DualPaneView = React.memo(function DualPaneView({ session }: DualPaneViewProps) {
+export const DualPaneView = React.memo(function DualPaneView({ session, showLocal, showRemote }: DualPaneViewProps) {
   const localRootsQuery = useQuery({
     queryKey: ["local:roots"],
     queryFn: () => ipc.local.roots(),
@@ -39,6 +44,9 @@ export const DualPaneView = React.memo(function DualPaneView({ session }: DualPa
   const navigatedRemote = React.useRef(false);
   const localPane = React.useRef<FilePaneHandle>(null);
   const remotePane = React.useRef<FilePaneHandle>(null);
+  const row = React.useRef<HTMLDivElement>(null);
+  const localRatio = usePanelSize("localRatio");
+  const both = showLocal && showRemote;
   const flow = useTransferFlow();
 
   // No remembered local folder: start at home once roots are loaded.
@@ -102,7 +110,7 @@ export const DualPaneView = React.memo(function DualPaneView({ session }: DualPa
 
   if (!localPath) {
     return (
-      <div className="h-full flex items-center justify-center" aria-busy="true">
+      <div className="panel h-full flex items-center justify-center" aria-busy="true">
         <Loader2Icon className="size-4 animate-spin text-tertiary" aria-label="Loading" />
       </div>
     );
@@ -110,8 +118,13 @@ export const DualPaneView = React.memo(function DualPaneView({ session }: DualPa
 
   return (
     <>
-      <PanelGroup storageKey="dual-pane" className="h-full">
-        <Panel minSize={200}>
+      <div ref={row} className="flex h-full min-w-0">
+        <section
+          aria-label="Files on this Mac"
+          data-focus-outline=""
+          className={cn("panel min-w-0 basis-0", !showLocal && "hidden")}
+          style={{ flexGrow: both ? localRatio : 1 }}
+        >
           <FilePane
             mode="local"
             path={localPath}
@@ -120,13 +133,29 @@ export const DualPaneView = React.memo(function DualPaneView({ session }: DualPa
             sessionId={session.sessionId}
             protocol={session.protocol}
             onTransfer={upload}
+            transferFolder={showRemote ? undefined : remotePath}
             onReceive={download}
             onSyncFolder={handleSyncFromLocal}
-            onSwitchPane={focusRemote}
+            onSwitchPane={showRemote ? focusRemote : undefined}
             handleRef={localPane}
           />
-        </Panel>
-        <Panel minSize={200}>
+        </section>
+        {both && (
+          <ResizeHandle
+            between="column"
+            label="Resize this Mac's files"
+            sizes="before"
+            value={localRatio * 100}
+            onResize={(px) => setPanelSize("localRatio", px / (row.current?.clientWidth || 1))}
+            onReset={() => resetPanelSize("localRatio")}
+          />
+        )}
+        <section
+          aria-label="Files on the server"
+          data-focus-outline=""
+          className={cn("panel min-w-0 basis-0", !showRemote && "hidden")}
+          style={{ flexGrow: both ? 1 - localRatio : 1 }}
+        >
           <FilePane
             mode="remote"
             path={remotePath}
@@ -137,13 +166,14 @@ export const DualPaneView = React.memo(function DualPaneView({ session }: DualPa
             profileId={session.profileId}
             hostLabel={session.name || session.host}
             onTransfer={download}
+            transferFolder={showLocal ? undefined : localPath}
             onReceive={upload}
             onSyncFolder={handleSyncFromRemote}
-            onSwitchPane={focusLocal}
+            onSwitchPane={showLocal ? focusLocal : undefined}
             handleRef={remotePane}
           />
-        </Panel>
-      </PanelGroup>
+        </section>
+      </div>
 
       {flow.element}
 

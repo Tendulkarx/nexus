@@ -24,16 +24,21 @@ function file(relPath: string, size: number, mtime: number): SyncFileEntry {
   return { relPath, size, mtime };
 }
 
+const at = (size: number, mtime: number) => ({ size, mtime, isDir: false });
+
 describe("computeSyncPlan", () => {
+  /** Covered by a test of its own below. */
+  const stamps = { local: expect.anything(), remote: expect.anything() };
+
   it("uploads a file that only exists locally, in upload mode", () => {
     const plan = computeSyncPlan([file("a.txt", 10, 1000)], [], { mode: "upload", deleteOrphans: false });
-    expect(plan).toEqual([{ relPath: "a.txt", action: "upload", size: 10, detail: "only on local", canDiff: false }]);
+    expect(plan).toEqual([{ relPath: "a.txt", action: "upload", size: 10, detail: "only on local", canDiff: false, local: expect.anything(), remote: null }]);
   });
 
   it("downloads a file that only exists remotely, in download mode", () => {
     const plan = computeSyncPlan([], [file("a.txt", 10, 1000)], { mode: "download", deleteOrphans: false });
     expect(plan).toEqual([
-      { relPath: "a.txt", action: "download", size: 10, detail: "only on remote", canDiff: false },
+      { relPath: "a.txt", action: "download", size: 10, detail: "only on remote", canDiff: false, local: null, remote: expect.anything() },
     ]);
   });
 
@@ -62,7 +67,7 @@ describe("computeSyncPlan", () => {
       { mode: "upload", deleteOrphans: false },
     );
     expect(plan).toEqual([
-      { relPath: "a.txt", action: "upload", size: 20, detail: "local is newer", canDiff: true },
+      { relPath: "a.txt", action: "upload", size: 20, detail: "local is newer", canDiff: true, ...stamps },
     ]);
   });
 
@@ -82,7 +87,7 @@ describe("computeSyncPlan", () => {
       { mode: "download", deleteOrphans: false },
     );
     expect(plan).toEqual([
-      { relPath: "a.txt", action: "download", size: 20, detail: "remote is newer", canDiff: true },
+      { relPath: "a.txt", action: "download", size: 20, detail: "remote is newer", canDiff: true, ...stamps },
     ]);
   });
 
@@ -115,7 +120,7 @@ describe("computeSyncPlan", () => {
       deleteOrphans: true,
     });
     expect(plan).toEqual([
-      { relPath: "remote-only.txt", action: "delete-remote", size: 10, detail: "only on remote", canDiff: false },
+      { relPath: "remote-only.txt", action: "delete-remote", size: 10, detail: "only on remote", canDiff: false, local: null, remote: expect.anything() },
     ]);
   });
 
@@ -125,7 +130,7 @@ describe("computeSyncPlan", () => {
       deleteOrphans: true,
     });
     expect(plan).toEqual([
-      { relPath: "local-only.txt", action: "delete-local", size: 10, detail: "only on local", canDiff: false },
+      { relPath: "local-only.txt", action: "delete-local", size: 10, detail: "only on local", canDiff: false, local: expect.anything(), remote: null },
     ]);
   });
 
@@ -136,8 +141,8 @@ describe("computeSyncPlan", () => {
       { mode: "two-way", deleteOrphans: false },
     );
     expect(plan).toEqual([
-      { relPath: "local-only.txt", action: "upload", size: 10, detail: "only on local", canDiff: false },
-      { relPath: "remote-only.txt", action: "download", size: 20, detail: "only on remote", canDiff: false },
+      { relPath: "local-only.txt", action: "upload", size: 10, detail: "only on local", canDiff: false, local: expect.anything(), remote: null },
+      { relPath: "remote-only.txt", action: "download", size: 20, detail: "only on remote", canDiff: false, local: null, remote: expect.anything() },
     ]);
   });
 
@@ -148,7 +153,7 @@ describe("computeSyncPlan", () => {
       { mode: "two-way", deleteOrphans: false },
     );
     expect(localNewer).toEqual([
-      { relPath: "a.txt", action: "conflict", size: 20, detail: "changed on both sides", canDiff: true },
+      { relPath: "a.txt", action: "conflict", size: 20, detail: "changed on both sides", canDiff: true, ...stamps },
     ]);
 
     const remoteNewer = computeSyncPlan(
@@ -157,7 +162,7 @@ describe("computeSyncPlan", () => {
       { mode: "two-way", deleteOrphans: false },
     );
     expect(remoteNewer).toEqual([
-      { relPath: "a.txt", action: "conflict", size: 10, detail: "changed on both sides", canDiff: true },
+      { relPath: "a.txt", action: "conflict", size: 10, detail: "changed on both sides", canDiff: true, ...stamps },
     ]);
   });
 
@@ -168,6 +173,19 @@ describe("computeSyncPlan", () => {
       { mode: "two-way", deleteOrphans: true },
     );
     expect(plan.every((entry) => entry.action !== "delete-local" && entry.action !== "delete-remote")).toBe(true);
+  });
+
+  it("records how each side looked, for the check before the entry runs", () => {
+    const plan = computeSyncPlan(
+      [file("both.txt", 20, 5000), file("local.txt", 1, 1000)],
+      [file("both.txt", 10, 1000), file("remote.txt", 2, 2000)],
+      { mode: "two-way", deleteOrphans: false },
+    );
+    expect(plan.map(({ relPath, local, remote }) => ({ relPath, local, remote }))).toEqual([
+      { relPath: "both.txt", local: at(20, 5000), remote: at(10, 1000) },
+      { relPath: "local.txt", local: at(1, 1000), remote: null },
+      { relPath: "remote.txt", local: null, remote: at(2, 2000) },
+    ]);
   });
 
   it("sorts the plan by relPath for a stable, predictable preview order", () => {
@@ -186,7 +204,7 @@ describe("computeSyncPlan", () => {
       { mode: "two-way", deleteOrphans: false },
     );
     expect(plan).toEqual([
-      { relPath: "photo.png", action: "conflict", size: 10, detail: "changed on both sides", canDiff: false },
+      { relPath: "photo.png", action: "conflict", size: 10, detail: "changed on both sides", canDiff: false, ...stamps },
     ]);
   });
 
@@ -198,7 +216,7 @@ describe("computeSyncPlan", () => {
       { mode: "upload", deleteOrphans: false },
     );
     expect(plan).toEqual([
-      { relPath: "a.txt", action: "upload", size: oversized, detail: "local is newer", canDiff: false },
+      { relPath: "a.txt", action: "upload", size: oversized, detail: "local is newer", canDiff: false, ...stamps },
     ]);
   });
 });
@@ -220,13 +238,16 @@ describe("isDiffEligible", () => {
 
 describe("validatePlanEntry (plans come back from the renderer)", () => {
   it("accepts a normal entry", () => {
-    expect(validatePlanEntry({ relPath: "a/b.txt", action: "upload", size: 3, detail: "x", canDiff: false })).toEqual({
+    const entry = {
       relPath: "a/b.txt",
       action: "upload",
       size: 3,
       detail: "x",
       canDiff: false,
-    });
+      local: at(3, 1),
+      remote: null,
+    };
+    expect(validatePlanEntry(entry)).toEqual(entry);
   });
 
   it.each(["../x", "a/../../x", "/etc/passwd", "a\\..\\b", "a\0b", ""])("rejects the path %j", (relPath) => {
@@ -235,6 +256,16 @@ describe("validatePlanEntry (plans come back from the renderer)", () => {
 
   it("rejects an unknown action", () => {
     expect(() => validatePlanEntry({ relPath: "a", action: "format-disk" })).toThrow(/action/);
+  });
+
+  it.each([
+    ["no record of the sides", { action: "upload" }, /no record/],
+    ["an upload with nothing local", { action: "upload", local: null, remote: at(1, 1) }, /doesn't fit/],
+    ["a delete whose file has a copy", { action: "delete-local", local: at(1, 1), remote: at(1, 1) }, /doesn't fit/],
+    ["a folder", { action: "upload", local: { ...at(1, 1), isDir: true }, remote: null }, /folder/],
+    ["an unknown choice", { action: "conflict", local: at(1, 1), remote: at(2, 2), resolution: "both" }, /choice/],
+  ])("rejects %s", (_name, fields, message) => {
+    expect(() => validatePlanEntry({ relPath: "a", ...fields })).toThrow(message);
   });
 });
 
@@ -263,12 +294,14 @@ describe("SyncManager", () => {
     return pending;
   }
 
-  const entry = (relPath: string, action: "upload" | "download" | "delete-remote" = "upload") => ({
+  const entry = (relPath: string, action: "upload" | "delete-remote" = "upload") => ({
     relPath,
     action,
     size: 1,
     detail: "",
     canDiff: false,
+    local: action === "upload" ? at(1, 1000) : null,
+    remote: action === "upload" ? null : at(1, 1000),
   });
 
   it("runs at most 3 entries at once and creates each remote folder only once", async () => {
@@ -287,7 +320,7 @@ describe("SyncManager", () => {
     pending[0]!.resolve({ ok: true });
     await vi.waitFor(() => expect(pending).toHaveLength(4));
     for (const p of pending.slice(1)) p.resolve({ ok: true });
-    expect(await run).toEqual({ completed: 4, total: 4, failed: [] });
+    expect(await run).toEqual({ completed: 4, total: 4, failed: [], skipped: [] });
     expect(session.mkdir).toHaveBeenCalledTimes(1);
     expect(session.mkdir).toHaveBeenCalledWith("/r/d");
   });
@@ -322,6 +355,8 @@ describe("SyncManager", () => {
     expect(result.canceled).toBe(true);
     expect(result.completed).toBe(0);
     expect(result.failed).toEqual([]);
+    expect(result.skipped.map((s) => s.relPath).sort()).toEqual(["a", "b", "c", "d", "e"]);
+    expect(result.skipped.every((s) => s.reason === "stopped")).toBe(true);
     expect(transferManager.cancel).toHaveBeenCalledTimes(3);
     expect(transferManager.startTracked).toHaveBeenCalledTimes(3);
   });

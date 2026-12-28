@@ -16,7 +16,9 @@
  * target and is renamed over it (posix-rename@openssh.com when offered; else a
  * backup-and-swap that restores the original on failure), after copying the
  * original file's permission bits onto it. A symlinked target is resolved
- * first so the link itself survives.
+ * first so the link itself survives. An existing file is never written in
+ * place: where no temp file can be made beside it, the upload fails with
+ * StagedReplaceError and changes nothing.
  */
 import { randomBytes } from "crypto";
 import * as fs from "fs";
@@ -27,8 +29,9 @@ import { pipeline } from "stream/promises";
 
 import { logger } from "../../logger.js";
 
-import { TransferCanceledError, type ProgressCallback } from "./base-session.js";
+import { TransferCanceledError, type BeforeReplace, type ProgressCallback } from "./base-session.js";
 
+import type { TransferFileStamp } from "@shared/ipc-contract";
 import type { SFTPWrapper, Stats } from "ssh2";
 
 export const PART_SUFFIX = ".nexus-part";
@@ -37,6 +40,7 @@ export const CANCEL_SETTLE_MS = 3_000;
 const FALLBACK_CHUNK = 32 * 1024;
 const SFTP_NO_SUCH_FILE = 2;
 const SFTP_PERMISSION_DENIED = 3;
+const SFTP_FAILURE = 4;
 
 export type SftpChannel = Pick<
   SFTPWrapper,
@@ -78,8 +82,35 @@ function isNoSuchFile(err: unknown): boolean {
   return (err as { code?: unknown })?.code === SFTP_NO_SUCH_FILE;
 }
 
-function isPermissionDenied(err: unknown): boolean {
-  return (err as { code?: unknown })?.code === SFTP_PERMISSION_DENIED;
+/** Whether an upload to `temp` failed because the server wouldn't create it, not part-way or on this Mac. */
+async function tempRefused(channels: TransferChannels, temp: string, err: unknown): Promise<boolean> {
+  const code = (err as { code?: unknown })?.code;
+  if (code === SFTP_PERMISSION_DENIED) return true;
+  // What servers send for everything else, a read-only disk included. A temp file that's there means it broke off later.
+  if (code !== SFTP_FAILURE) return false;
+  try {
+    await lstat(channels.shared(), temp);
+    return false;
+  } catch (statErr) {
+    return isNoSuchFile(statErr);
+  }
+}
+
+/** What's at `remotePath`, following a symlink (a dangling one counts as itself); null when nothing is. */
+export async function sftpStat(channel: SftpChannel, remotePath: string): Promise<TransferFileStamp | null> {
+  let st: Stats;
+  try {
+    st = await stat(channel, remotePath);
+  } catch (err) {
+    if (!isNoSuchFile(err)) throw err;
+    try {
+      st = await lstat(channel, remotePath);
+    } catch (linkErr) {
+      if (isNoSuchFile(linkErr)) return null;
+      throw linkErr;
+    }
+  }
+  return { size: st.size, mtime: (st.mtime ?? 0) * 1000, isDir: st.isDirectory() };
 }
 
 function endQuietly(channel: SftpChannel | null): void {
@@ -206,6 +237,7 @@ export async function sftpDownload(
   localPath: string,
   onProgress: ProgressCallback,
   signal: AbortSignal,
+  beforeReplace?: BeforeReplace,
 ): Promise<void> {
   if (signal.aborted) throw new TransferCanceledError();
   const part = localPath + PART_SUFFIX;
@@ -213,6 +245,7 @@ export async function sftpDownload(
     await withChannel(channels, (channel, dedicated) =>
       copy("get", channel, dedicated, remotePath, part, onProgress, signal),
     );
+    await beforeReplace?.();
     if (signal.aborted) throw new TransferCanceledError();
     await fsp.rename(part, localPath);
   } catch (err) {
@@ -296,12 +329,25 @@ export function uploadBackupPath(target: string): string {
   return posix.join(posix.dirname(target), `.${posix.basename(target)}.${randomBytes(4).toString("hex")}.nexus-backup`);
 }
 
+/** An upload or save that couldn't be staged beside its target. Worded for the user; avoids "permission denied", which gets reworded. */
+export class StagedReplaceError extends Error {
+  constructor(target: string) {
+    super(
+      `“${posix.basename(target)}” wasn't replaced, and the server's copy is unchanged. The server wouldn't create a temporary ` +
+        `file in ${posix.dirname(target)}, which replacing it safely needs: writing straight over the file could leave it cut ` +
+        `off. Get write access to that folder, or put your version somewhere else.`,
+    );
+    this.name = "StagedReplaceError";
+  }
+}
+
 export async function sftpUpload(
   channels: TransferChannels,
   localPath: string,
   remotePath: string,
   onProgress: ProgressCallback,
   signal: AbortSignal,
+  beforeReplace?: BeforeReplace,
 ): Promise<void> {
   if (signal.aborted) throw new TransferCanceledError();
   const state: { temp: string | null } = { temp: null };
@@ -313,13 +359,11 @@ export async function sftpUpload(
       try {
         await copy("put", channel, dedicated, localPath, temp, onProgress, signal);
       } catch (err) {
-        // A writable file in a folder we can't create files in (e.g. a group-writable config
-        // under /etc): no temp file was made, so fall back to writing the file in place, as before.
-        if (!target.existed || signal.aborted || !isPermissionDenied(err)) throw err;
-        state.temp = null;
-        logger.warn("sftp", "Can't create a temp file beside the target; writing it in place", { remotePath });
-        await copy("put", channel, dedicated, localPath, target.path, onProgress, signal);
-        return;
+        // A writable file in a folder we can't create files in (e.g. a group-writable config under
+        // /etc). Writing it in place would truncate it first, so say why it can't be replaced instead.
+        if (!target.existed || signal.aborted || !(await tempRefused(channels, temp, err))) throw err;
+        logger.warn("sftp", "Can't create a temp file beside the target; leaving it alone", { remotePath, err });
+        throw new StagedReplaceError(target.path);
       }
       if (signal.aborted) throw new TransferCanceledError();
       if (target.mode !== null) {
@@ -327,6 +371,9 @@ export async function sftpUpload(
           logger.warn("sftp", "Couldn't copy permissions onto the uploaded file", { remotePath, err }),
         );
       }
+      // Last, so as little as possible can happen between the check and the rename.
+      await beforeReplace?.();
+      if (signal.aborted) throw new TransferCanceledError();
       await replaceRemote(channel, temp, target.path, target.existed);
       state.temp = null;
     });

@@ -19,18 +19,34 @@
  */
 import * as React from "react";
 import {
+  ChevronDownIcon,
   KeyboardIcon,
   Loader2Icon,
   MaximizeIcon,
   MinimizeIcon,
   MonitorIcon,
   RefreshCwIcon,
+  ScalingIcon,
   UnplugIcon,
 } from "lucide-react";
 import { ipc } from "@renderer/lib/ipc";
 import { useNativeOverlayCount } from "@renderer/lib/native-overlay-store";
-import { AlertDialog, Button, Text } from "@renderer/lib/ui";
-import type { DisplayBounds, DisplaySessionState, DisplayTrustPromptEvent, SessionInfo } from "@shared/ipc-contract";
+import { getPreferences } from "@renderer/lib/preferences";
+import { AlertDialog, Button, Text, toast } from "@renderer/lib/ui";
+import {
+  DISPLAY_RESOLUTIONS,
+  desktopProblemMessage,
+  resolutionLabel,
+  type DisplayResolution,
+} from "@shared/display-resolution";
+import type {
+  DisplayBounds,
+  DisplayDesktopEvent,
+  DisplaySessionState,
+  DisplayTrustPromptEvent,
+  SessionInfo,
+} from "@shared/ipc-contract";
+import { desktopShouldTakeFocus } from "./desktop-focus";
 import { displayIpc, ipcErrorMessage } from "./display-ipc";
 
 interface RemoteDesktopPaneProps {
@@ -58,6 +74,13 @@ export function RemoteDesktopPane({ session }: RemoteDesktopPaneProps) {
   const [state, setState] = React.useState<DisplaySessionState>("connecting");
   const [message, setMessage] = React.useState<string | undefined>(undefined);
   const [trustPrompt, setTrustPrompt] = React.useState<DisplayTrustPromptEvent | null>(null);
+  // Main owns the choice (it outlives this pane, e.g. across a pop-out); this is its last word.
+  const [desktop, setDesktop] = React.useState<Omit<DisplayDesktopEvent, "sessionId">>(() => ({
+    resolution: getPreferences().remoteDesktop.rdpResolution,
+    width: null,
+    height: null,
+    problem: null,
+  }));
   const [inView, setInView] = React.useState(true);
   const [fullScreen, setFullScreen] = React.useState(false);
   const overlayCount = useNativeOverlayCount();
@@ -69,27 +92,46 @@ export function RemoteDesktopPane({ session }: RemoteDesktopPaneProps) {
     return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
   }, []);
 
+  /** Starts the session, takes over the running one, or with `restart` replaces it. */
+  const connect = React.useCallback(
+    (restart: boolean) => {
+      const bounds = readBounds();
+      if (!bounds) return;
+      connectedRef.current = true;
+      const resolution = getPreferences().remoteDesktop.rdpResolution;
+      void ipc.display.connect({ sessionId, bounds, resolution, restart }).catch((err) => {
+        if (!connectedRef.current) return; // unmounted meanwhile
+        setState("error");
+        setMessage(ipcErrorMessage(err));
+      });
+    },
+    [sessionId, readBounds],
+  );
+
   const sendBounds = React.useCallback(() => {
     const bounds = readBounds();
     if (!bounds) return;
     if (!connectedRef.current) {
-      connectedRef.current = true;
-      void ipc.display.connect({ sessionId, bounds }).catch((err) => {
-        setState("error");
-        setMessage(ipcErrorMessage(err));
-      });
+      connect(false);
     } else if (bounds.width > 0 && bounds.height > 0) {
       // A hidden tab reports a zero rect; the view is hidden through setVisible instead.
       void ipc.display.resize({ sessionId, bounds }).catch(() => {});
     }
-  }, [sessionId, readBounds]);
+  }, [sessionId, readBounds, connect]);
+
+  React.useEffect(() => {
+    return displayIpc.onDesktop(({ sessionId: id, ...next }) => {
+      if (id === sessionId) setDesktop(next);
+    });
+  }, [sessionId]);
 
   React.useEffect(() => {
     return ipc.display.onStatus(({ sessionId: id, state: newState, message: newMessage }) => {
       if (id !== sessionId) return;
       setState(newState);
       setMessage(newMessage);
-      if (newState !== "connecting") setTrustPrompt(null);
+      // Every status ends the last prompt; one that is still open is sent again after it.
+      setTrustPrompt(null);
     });
   }, [sessionId]);
 
@@ -100,9 +142,12 @@ export function RemoteDesktopPane({ session }: RemoteDesktopPaneProps) {
   }, [sessionId]);
 
   const respondToTrustPrompt = React.useCallback(
-    (trusted: boolean) => {
-      setTrustPrompt(null);
-      void ipc.display.trustDecision({ sessionId, trusted }).catch(() => {});
+    ({ promptId }: DisplayTrustPromptEvent, trusted: boolean) => {
+      // Only this prompt: a newer one may have arrived since the dialog was drawn.
+      setTrustPrompt((current) => (current?.promptId === promptId ? null : current));
+      void ipc.display.trustDecision({ sessionId, promptId, trusted }).catch((err) => {
+        toast.error("Couldn't save the certificate decision", { description: ipcErrorMessage(err) });
+      });
     },
     [sessionId],
   );
@@ -123,6 +168,20 @@ export function RemoteDesktopPane({ session }: RemoteDesktopPaneProps) {
     );
     intersectionObserver.observe(el);
 
+    // Moving to a display with another pixel density changes the Retina size
+    // without changing the pane's. The query only matches the current density,
+    // so it's renewed after each change.
+    let density: MediaQueryList;
+    const watchDensity = () => {
+      density = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+      density.addEventListener("change", onDensityChange, { once: true });
+    };
+    const onDensityChange = () => {
+      sendBounds();
+      watchDensity();
+    };
+    watchDensity();
+
     // Initial connect (or, if the session is already running in another
     // window, moving its view here) — fires once on mount before any observer.
     sendBounds();
@@ -130,6 +189,7 @@ export function RemoteDesktopPane({ session }: RemoteDesktopPaneProps) {
     return () => {
       resizeObserver.disconnect();
       intersectionObserver.disconnect();
+      density.removeEventListener("change", onDensityChange);
       if (connectedRef.current) {
         // Keeps the connection: closing the tab ends it via session:disconnect.
         void displayIpc.detach({ sessionId }).catch(() => {});
@@ -143,7 +203,8 @@ export function RemoteDesktopPane({ session }: RemoteDesktopPaneProps) {
   // nothing in the DOM needs to be on top of it.
   const nativeVisible = state === "connected" && inView && overlayCount === 0;
   React.useEffect(() => {
-    void displayIpc.setVisible({ sessionId, visible: nativeVisible }).catch(() => {});
+    const focus = nativeVisible && desktopShouldTakeFocus(document.activeElement, rootRef.current);
+    void displayIpc.setVisible({ sessionId, visible: nativeVisible, focus }).catch(() => {});
   }, [sessionId, nativeVisible]);
 
   React.useEffect(() => {
@@ -164,18 +225,27 @@ export function RemoteDesktopPane({ session }: RemoteDesktopPaneProps) {
     else void rootRef.current?.requestFullscreen().catch(() => {});
   }
 
-  async function reconnect() {
+  function reconnect() {
     setState("connecting");
     setMessage(undefined);
     setTrustPrompt(null);
+    connect(true);
+  }
+
+  async function chooseResolution() {
+    // A native menu: a DOM one would be covered by the native view.
+    const { commandId } = await window.nexusAPI.Menu.popup({
+      items: DISPLAY_RESOLUTIONS.map((r, i) => ({
+        label: `${r === desktop.resolution ? "✓ " : ""}${resolutionLabel(r)}`,
+        commandId: i,
+      })),
+    });
+    const resolution: DisplayResolution | undefined = commandId === null ? undefined : DISPLAY_RESOLUTIONS[commandId];
+    if (!resolution) return;
     try {
-      await ipc.display.disconnect({ sessionId });
-      const bounds = readBounds() ?? { x: 0, y: 0, width: 0, height: 0 };
-      connectedRef.current = true;
-      await ipc.display.connect({ sessionId, bounds });
+      await displayIpc.setResolution({ sessionId, resolution });
     } catch (err) {
-      setState("error");
-      setMessage(ipcErrorMessage(err));
+      toast.error("Couldn't change the resolution", { description: ipcErrorMessage(err) });
     }
   }
 
@@ -194,8 +264,20 @@ export function RemoteDesktopPane({ session }: RemoteDesktopPaneProps) {
       <div className="flex flex-wrap items-center gap-1 px-3 py-1.5 border-b border-separator shrink-0">
         <Text variant="small" color="secondary" className="mr-auto truncate">
           {statusLine(state, session.host)}
+          {connected && desktop.width !== null && ` · ${desktop.width}×${desktop.height}`}
         </Text>
-        <Button variant="transparent" size="small" className="gap-1.5" onClick={() => void reconnect()}>
+        <Button
+          variant="transparent"
+          size="small"
+          className="gap-1.5"
+          aria-haspopup="menu"
+          aria-label={`Resolution: ${resolutionLabel(desktop.resolution)}`}
+          onClick={() => void chooseResolution()}
+        >
+          <ScalingIcon className="size-3.5" /> {resolutionLabel(desktop.resolution)}
+          <ChevronDownIcon className="size-3.5 text-tertiary" />
+        </Button>
+        <Button variant="transparent" size="small" className="gap-1.5" onClick={reconnect}>
           <RefreshCwIcon className="size-3.5" /> Reconnect
         </Button>
         <Button
@@ -221,6 +303,19 @@ export function RemoteDesktopPane({ session }: RemoteDesktopPaneProps) {
           <UnplugIcon className="size-3.5" /> Disconnect
         </Button>
       </div>
+
+      {connected && desktop.problem && (
+        <div role="status" className="flex items-center gap-2 border-b border-separator px-3 py-1.5 shrink-0">
+          <Text variant="small" color="secondary" className="mr-auto">
+            {desktopProblemMessage(desktop.problem)}
+          </Text>
+          {desktop.problem !== "tooLarge" && (
+            <Button variant="filled" size="small" onClick={reconnect}>
+              Reconnect
+            </Button>
+          )}
+        </div>
+      )}
 
       <div className="relative flex-1 min-h-0 bg-black">
         {/* The native view is composited by macOS at this element's bounds — this div is intentionally transparent/empty. */}
@@ -249,7 +344,7 @@ export function RemoteDesktopPane({ session }: RemoteDesktopPaneProps) {
               {state === "error" && (
                 <p className="text-sm text-secondary">{message || "The Remote Desktop connection failed."}</p>
               )}
-              <Button variant="accent" size="small" className="gap-1.5" onClick={() => void reconnect()}>
+              <Button variant="accent" size="small" className="gap-1.5" onClick={reconnect}>
                 <RefreshCwIcon className="size-3.5" /> Reconnect
               </Button>
             </div>
@@ -259,30 +354,32 @@ export function RemoteDesktopPane({ session }: RemoteDesktopPaneProps) {
 
       {trustPrompt && !trustPrompt.changed && (
         <AlertDialog
+          key={trustPrompt.promptId}
           open
           onOpenChange={(open) => {
-            if (!open) respondToTrustPrompt(false);
+            if (!open) respondToTrustPrompt(trustPrompt, false);
           }}
           title="Verify Remote Desktop Certificate"
           description={`Nexus hasn't connected to ${session.host} before. Its certificate fingerprint is:\n\n${trustPrompt.fingerprint}\n\nTrust this certificate and continue connecting?`}
           confirmLabel="Trust & Connect"
           confirmVariant="accent"
-          onConfirm={() => respondToTrustPrompt(true)}
+          onConfirm={() => respondToTrustPrompt(trustPrompt, true)}
         />
       )}
 
       {trustPrompt && trustPrompt.changed && (
         <AlertDialog
+          key={trustPrompt.promptId}
           open
           onOpenChange={(open) => {
-            if (!open) respondToTrustPrompt(false);
+            if (!open) respondToTrustPrompt(trustPrompt, false);
           }}
           title="Certificate Changed — Possible Security Risk"
           description={`The certificate presented by ${session.host} has changed since you last connected and trusted it.\n\nPreviously trusted:\n${trustPrompt.previousFingerprint}\n\nNow presenting:\n${trustPrompt.fingerprint}\n\nThis can mean the server was reinstalled or its certificate was rotated — or it can mean someone is intercepting your connection. Only continue if you're sure this is expected.`}
           confirmLabel="I understand the risk — Connect Anyway"
           confirmVariant="destructive"
           danger
-          onConfirm={() => respondToTrustPrompt(true)}
+          onConfirm={() => respondToTrustPrompt(trustPrompt, true)}
         />
       )}
     </div>

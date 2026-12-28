@@ -23,12 +23,12 @@ export const RadioGroupItem = React.forwardRef<HTMLButtonElement, React.Componen
       className={cn(
         "flex size-4 shrink-0 items-center justify-center rounded-full border border-field transition-colors",
         focusRing,
-        "data-[state=checked]:border-accent disabled:opacity-50",
+        "data-[state=checked]:border-accent-fill disabled:opacity-50",
         className,
       )}
       {...props}
     >
-      <Rx.Indicator className="size-2 rounded-full bg-accent" />
+      <Rx.Indicator className="size-2 rounded-full bg-accent-fill" />
     </Rx.Item>
   ),
 );

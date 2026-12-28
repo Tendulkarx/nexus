@@ -12,10 +12,10 @@
 import type { ITheme } from "@xterm/xterm";
 
 export const OB_DARK_THEME: ITheme = {
-  background: "#182028",
+  background: "#191a1d",
   foreground: "#f8f8f2",
   cursor: "#8be9fd",
-  cursorAccent: "#182028",
+  cursorAccent: "#191a1d",
   selectionBackground: "#8be9fd55",
   black: "#073642",
   red: "#dc322f",

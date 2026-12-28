@@ -1,3 +1,4 @@
+#import <Carbon/Carbon.h>
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
 
@@ -7,12 +8,20 @@
 #include <mutex>
 #include <vector>
 
+#include "input_state.h"
+#include "view_geometry.h"
+
 // ── NexusDisplayNSView ───────────────────────────────────────────────────
 // A layer-backed NSView that draws whatever BGRA32 framebuffer the protocol
 // backend last handed it, and forwards real Cocoa mouse/keyboard events to
 // the backend. Making this view the window's first responder for its bounds
 // is what gets us native input handling for free — no synthetic event relay
 // from the Electron renderer.
+//
+// The frame sits in its own sublayer, placed by FitFrame (view_geometry.h);
+// pointer positions go back through the same rectangle. The rectangle always
+// belongs to the frame on screen, so a click lands on what the user sees even
+// while the server is still changing its desktop size.
 @interface NexusDisplayNSView : NSView
 // Holds a reference to the backend's input side. Cleared synchronously (on
 // the main thread, where every Cocoa event handler below also runs) before
@@ -21,11 +30,22 @@
 // simply drops input once stopped.
 - (void)setInputSink:(std::shared_ptr<nexus::InputSink>)sink;
 - (void)presentFrame:(NSData*)pixels width:(int)width height:(int)height;
+// Releases every key and mouse button the remote side thinks is down.
+- (void)releaseInput;
 @end
 
 @implementation NexusDisplayNSView {
-  CGImageRef _lastFrame;
+  CALayer* _frameLayer;
+  NSTrackingArea* _trackingArea;
+  int _frameWidth;
+  int _frameHeight;
+  nexus::ContentRect _content;
   std::shared_ptr<nexus::InputSink> _input;
+  nexus::KeyState _keys;
+  nexus::WheelAccumulator _wheelX;
+  nexus::WheelAccumulator _wheelY;
+  int _buttons;
+  nexus::FramePoint _lastPoint;
 }
 
 - (instancetype)initWithFrame:(NSRect)frameRect {
@@ -33,20 +53,23 @@
   if (self) {
     self.wantsLayer = YES;
     self.layer.backgroundColor = [NSColor blackColor].CGColor;
+    self.layer.masksToBounds = YES;
+    // Follows the window during a live resize, until the renderer reports the exact bounds.
+    self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    _frameLayer = [CALayer layer];
+    _frameLayer.contentsGravity = kCAGravityResize;
+    _frameLayer.opaque = YES;
+    [self.layer addSublayer:_frameLayer];
   }
   return self;
 }
 
 - (void)dealloc {
-  if (_lastFrame) CGImageRelease(_lastFrame);
+  [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
 - (void)setInputSink:(std::shared_ptr<nexus::InputSink>)sink {
   _input = std::move(sink);
-}
-
-- (BOOL)acceptsFirstResponder {
-  return YES;
 }
 
 - (void)presentFrame:(NSData*)pixels width:(int)width height:(int)height {
@@ -60,53 +83,216 @@
                                     kCGRenderingIntentDefault);
   CGDataProviderRelease(provider);
   CGColorSpaceRelease(colorSpace);
+  if (!image) return;
 
-  if (_lastFrame) CGImageRelease(_lastFrame);
-  _lastFrame = image;
-
-  self.layer.contents = (__bridge id)image;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  _frameLayer.contents = (__bridge id)image;
+  if (width != _frameWidth || height != _frameHeight) {
+    _frameWidth = width;
+    _frameHeight = height;
+    [self placeFrame];
+  }
+  [CATransaction commit];
+  CGImageRelease(image);
 }
 
-// ── Input forwarding ───────────────────────────────────────────────────
-// Forwards basic mouse position/buttons + keyboard; a full mapping (modifier
-// keys, keysym translation beyond ASCII, scroll wheel) is real follow-up
-// work, flagged in the README.
-
-- (void)mouseMoved:(NSEvent*)event {
-  [self forwardMouse:event buttonMask:0];
-}
-- (void)mouseDragged:(NSEvent*)event {
-  [self forwardMouse:event buttonMask:1];
-}
-- (void)mouseDown:(NSEvent*)event {
-  [self.window makeFirstResponder:self];
-  [self forwardMouse:event buttonMask:1];
-}
-- (void)mouseUp:(NSEvent*)event {
-  [self forwardMouse:event buttonMask:0];
+- (void)placeFrame {
+  CGFloat backing = self.window ? self.window.backingScaleFactor : 1;
+  NSSize size = self.bounds.size;
+  _content = nexus::FitFrame(size.width, size.height, _frameWidth, _frameHeight, backing);
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  // _content is measured from the top; this view's layer from the bottom.
+  _frameLayer.frame =
+      CGRectMake(_content.x, size.height - _content.y - _content.height, _content.width, _content.height);
+  _frameLayer.magnificationFilter =
+      nexus::IsWholePixelScale(_content, backing) ? kCAFilterNearest : kCAFilterLinear;
+  [CATransaction commit];
 }
 
-- (void)forwardMouse:(NSEvent*)event buttonMask:(int)buttonMask {
-  std::shared_ptr<nexus::InputSink> input = _input;
-  if (!input) return;
+- (void)setFrameSize:(NSSize)size {
+  [super setFrameSize:size];
+  [self placeFrame];
+}
+
+- (void)viewDidChangeBackingProperties {
+  [super viewDidChangeBackingProperties];
+  [self placeFrame];
+}
+
+// ── Keyboard focus ─────────────────────────────────────────────────────
+
+- (BOOL)acceptsFirstResponder {
+  return YES;
+}
+
+- (BOOL)becomeFirstResponder {
+  if (self.window.isKeyWindow) [self sendFocusIn];
+  return YES;
+}
+
+- (BOOL)resignFirstResponder {
+  [self releaseInput];
+  return YES;
+}
+
+- (void)viewWillMoveToWindow:(NSWindow*)window {
+  [super viewWillMoveToWindow:window];
+  NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
+  [center removeObserver:self];
+  if (!window) return;
+  [center addObserver:self
+             selector:@selector(windowDidBecomeKey:)
+                 name:NSWindowDidBecomeKeyNotification
+               object:window];
+  [center addObserver:self
+             selector:@selector(windowDidResignKey:)
+                 name:NSWindowDidResignKeyNotification
+               object:window];
+}
+
+- (void)viewDidMoveToWindow {
+  [super viewDidMoveToWindow];
+  [self placeFrame];  // the new window may be on a display with another backing scale
+}
+
+- (void)windowDidBecomeKey:(NSNotification*)notification {
+  if (self.window.firstResponder == self) [self sendFocusIn];
+}
+
+- (void)windowDidResignKey:(NSNotification*)notification {
+  [self releaseInput];
+}
+
+- (void)sendFocusIn {
+  if (_input) _input->SendFocusIn(([NSEvent modifierFlags] & NSEventModifierFlagCapsLock) != 0);
+}
+
+- (void)sendKeys:(const std::vector<nexus::KeyChange>&)changes {
+  if (!_input) return;
+  for (const auto& change : changes) _input->SendKeyEvent(change.keyCode, change.down);
+}
+
+- (void)releaseInput {
+  [self sendKeys:_keys.ReleaseAll()];
+  if (_buttons != 0) {
+    _buttons = 0;
+    if (_input) _input->SendPointerEvent(_lastPoint.x, _lastPoint.y, 0);
+  }
+  _wheelX.Reset();
+  _wheelY.Reset();
+}
+
+// ── Pointer ────────────────────────────────────────────────────────────
+
+- (void)updateTrackingAreas {
+  [super updateTrackingAreas];
+  if (_trackingArea) return;  // NSTrackingInVisibleRect keeps it the size of the view
+  _trackingArea = [[NSTrackingArea alloc]
+      initWithRect:NSZeroRect
+           options:NSTrackingMouseMoved | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect
+             owner:self
+          userInfo:nil];
+  [self addTrackingArea:_trackingArea];
+}
+
+- (void)resetCursorRects {
+  [self addCursorRect:self.bounds cursor:[NSCursor arrowCursor]];
+}
+
+- (nexus::FramePoint)framePointFor:(NSEvent*)event {
   NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-  // Cocoa's origin is bottom-left; RDP's is top-left.
-  int x = static_cast<int>(p.x);
-  int y = static_cast<int>(self.bounds.size.height - p.y);
-  input->SendPointerEvent(x, y, buttonMask);
+  // Cocoa's origin is bottom-left; the frame's is top-left.
+  return nexus::MapToFrame(_content, _frameWidth, _frameHeight, p.x, self.bounds.size.height - p.y);
+}
+
+- (void)pointerMoved:(NSEvent*)event {
+  nexus::FramePoint point = [self framePointFor:event];
+  // Outside the picture only a drag that began inside it goes on, along the edge.
+  if (!_input || (!point.inside && _buttons == 0)) return;
+  _lastPoint = point;
+  _input->SendPointerEvent(point.x, point.y, _buttons);
+}
+
+- (void)button:(int)mask down:(BOOL)down event:(NSEvent*)event {
+  if (down) {
+    if (self.window.firstResponder != self) [self.window makeFirstResponder:self];
+    [self syncModifiers:event];
+  }
+  nexus::FramePoint point = [self framePointFor:event];
+  if (!_input || (down ? !point.inside : !(_buttons & mask))) return;
+  _buttons = down ? (_buttons | mask) : (_buttons & ~mask);
+  _lastPoint = point;
+  _input->SendPointerEvent(point.x, point.y, _buttons);
+}
+
+- (void)mouseMoved:(NSEvent*)event { [self pointerMoved:event]; }
+- (void)mouseDragged:(NSEvent*)event { [self pointerMoved:event]; }
+- (void)rightMouseDragged:(NSEvent*)event { [self pointerMoved:event]; }
+- (void)otherMouseDragged:(NSEvent*)event { [self pointerMoved:event]; }
+- (void)mouseDown:(NSEvent*)event { [self button:1 down:YES event:event]; }
+- (void)mouseUp:(NSEvent*)event { [self button:1 down:NO event:event]; }
+- (void)rightMouseDown:(NSEvent*)event { [self button:2 down:YES event:event]; }
+- (void)rightMouseUp:(NSEvent*)event { [self button:2 down:NO event:event]; }
+- (void)otherMouseDown:(NSEvent*)event {
+  if (event.buttonNumber == 2) [self button:4 down:YES event:event];
+}
+- (void)otherMouseUp:(NSEvent*)event {
+  if (event.buttonNumber == 2) [self button:4 down:NO event:event];
+}
+
+- (void)scrollWheel:(NSEvent*)event {
+  if (event.phase == NSEventPhaseBegan) {
+    _wheelX.Reset();
+    _wheelY.Reset();
+  }
+  nexus::FramePoint point = [self framePointFor:event];
+  if (!_input || !point.inside) return;
+  BOOL precise = event.hasPreciseScrollingDeltas;
+  int vertical = _wheelY.Add(event.scrollingDeltaY, precise);
+  int horizontal = _wheelX.Add(-event.scrollingDeltaX, precise);  // RDP counts to the right, macOS to the left
+  if (vertical) _input->SendWheelEvent(point.x, point.y, vertical, false);
+  if (horizontal) _input->SendWheelEvent(point.x, point.y, horizontal, true);
+}
+
+// ── Keyboard ───────────────────────────────────────────────────────────
+// Physical key codes are sent, not characters. ⌘ stays with macOS and Nexus
+// (menus, ⌘Tab): keys pressed with it aren't forwarded, and pressing it lets
+// go of everything held, since macOS sends no key-up while ⌘ is down.
+
+- (void)syncModifiers:(NSEvent*)event {
+  if (event.modifierFlags & NSEventModifierFlagCommand) [self sendKeys:_keys.ReleaseAll()];
+  else [self sendKeys:_keys.SetModifiers(event.modifierFlags)];
+}
+
+- (uint16_t)keyCodeFor:(NSEvent*)event {
+  // ISO keyboards report the key left of 1 and the one beside left Shift the
+  // other way round from their positions on a PC keyboard.
+  uint16_t code = event.keyCode;
+  if ((code == kVK_ISO_Section || code == kVK_ANSI_Grave) && KBGetLayoutType(LMGetKbdType()) == kKeyboardISO) {
+    return code == kVK_ISO_Section ? kVK_ANSI_Grave : kVK_ISO_Section;
+  }
+  return code;
 }
 
 - (void)keyDown:(NSEvent*)event {
-  std::shared_ptr<nexus::InputSink> input = _input;
-  if (!input) return;
-  NSString* chars = event.charactersIgnoringModifiers;
-  if (chars.length > 0) input->SendKeyEvent(static_cast<uint32_t>([chars characterAtIndex:0]), true);
+  [self syncModifiers:event];
+  if (event.modifierFlags & NSEventModifierFlagCommand) return;
+  [self sendKeys:{_keys.KeyDown([self keyCodeFor:event])}];
 }
+
 - (void)keyUp:(NSEvent*)event {
-  std::shared_ptr<nexus::InputSink> input = _input;
-  if (!input) return;
-  NSString* chars = event.charactersIgnoringModifiers;
-  if (chars.length > 0) input->SendKeyEvent(static_cast<uint32_t>([chars characterAtIndex:0]), false);
+  [self sendKeys:_keys.KeyUp([self keyCodeFor:event])];
+}
+
+- (void)flagsChanged:(NSEvent*)event {
+  if (event.keyCode == kVK_CapsLock) {
+    // One event per toggle, on or off: a full key press on the remote side.
+    [self sendKeys:{{kVK_CapsLock, true}, {kVK_CapsLock, false}}];
+    return;
+  }
+  [self syncModifiers:event];
 }
 
 @end
@@ -159,8 +345,10 @@ void DisplaySession::PlaceView(const DisplayBounds& bounds) {
 
 bool DisplaySession::Connect(const std::string& protocol, const std::string& host, int port,
                              const std::string& username, const std::string& secret, void* hostView,
-                             const DisplayBounds& bounds, std::function<void(bool, const std::string&)> onStatus,
-                             std::function<void(const std::string&)> onCertificateVerify) {
+                             const DisplayBounds& bounds, const DesktopSize& desktop,
+                             std::function<void(bool, const std::string&)> onStatus,
+                             CertificateVerifyCallback onCertificateVerify,
+                             DesktopCallback onDesktop) {
   if (protocol != "rdp") {
     onStatus(false, "Unknown display protocol: " + protocol);
     return false;
@@ -237,14 +425,16 @@ bool DisplaySession::Connect(const std::string& protocol, const std::string& hos
   options.port = port;
   options.username = username;
   options.password = secret;
-  // Status/certificate callbacks are passed straight through: they're called
+  options.desktop = desktop;
+  // Status/certificate/desktop callbacks are passed straight through: they're called
   // on the worker, and addon.mm's ThreadSafeFunction wrappers are what make
   // that safe.
-  rdpBackend_->Start(options, onFrame, std::move(onStatus), std::move(onCertificateVerify));
+  rdpBackend_->Start(options, onFrame, std::move(onStatus), std::move(onCertificateVerify),
+                     std::move(onDesktop));
   return true;
 }
 
-bool DisplaySession::Attach(void* hostView, const DisplayBounds& bounds) {
+bool DisplaySession::Attach(void* hostView, const DisplayBounds& bounds, const DesktopSize& desktop) {
   NSView* contentView = (__bridge NSView*)hostView;
   if (!view_ || !contentView) return false;
   if (view_.superview != contentView) {
@@ -252,47 +442,55 @@ bool DisplaySession::Attach(void* hostView, const DisplayBounds& bounds) {
     [contentView addSubview:view_ positioned:NSWindowAbove relativeTo:nil];
   }
   PlaceView(bounds);
-  if (rdpBackend_) rdpBackend_->RequestResize(static_cast<int>(bounds.width), static_cast<int>(bounds.height));
+  if (rdpBackend_) rdpBackend_->RequestResize(desktop);
   return true;
 }
 
-void DisplaySession::Detach() {
-  if (!view_) return;
+bool DisplaySession::ReleaseFocus() {
+  [view_ releaseInput];
   NSWindow* window = view_.window;
-  if (window && window.firstResponder == view_) [window makeFirstResponder:nil];
+  if (!window || window.firstResponder != view_) return false;
+  [window makeFirstResponder:nil];
+  return true;
+}
+
+bool DisplaySession::Detach() {
+  if (!view_) return false;
+  bool hadFocus = ReleaseFocus();
   [view_ removeFromSuperview];
+  return hadFocus;
 }
 
-void DisplaySession::ResolveCertificateTrust(bool trusted) {
-  if (rdpBackend_) rdpBackend_->ResolveCertificateTrust(trusted);
+bool DisplaySession::ResolveCertificateTrust(uint32_t promptId, bool trusted) {
+  return rdpBackend_ && rdpBackend_->ResolveCertificateTrust(promptId, trusted);
 }
 
-void DisplaySession::Resize(const DisplayBounds& bounds) {
+void DisplaySession::Resize(const DisplayBounds& bounds, const DesktopSize& desktop) {
   if (!view_) return;
   PlaceView(bounds);
-  if (rdpBackend_) rdpBackend_->RequestResize(static_cast<int>(bounds.width), static_cast<int>(bounds.height));
+  if (rdpBackend_) rdpBackend_->RequestResize(desktop);
 }
 
-void DisplaySession::SetVisible(bool visible) {
+bool DisplaySession::SetVisible(bool visible, bool focus) {
   visible_ = visible;
-  if (!view_) return;
-  if (!visible) {
-    // Give keyboard focus back to the window so the DOM overlay that caused
-    // this (palette, dialog) can take it; main then focuses the web contents.
-    NSWindow* window = view_.window;
-    if (window && window.firstResponder == view_) [window makeFirstResponder:nil];
-  }
+  if (!view_) return false;
+  // Give keyboard focus back to the window so the DOM overlay that caused
+  // this (palette, dialog) can take it; main then focuses the web contents.
+  bool hadFocus = !visible && ReleaseFocus();
   view_.hidden = !visible;
   if (visible && view_.superview) {
     [view_.superview addSubview:view_ positioned:NSWindowAbove relativeTo:nil];
   }
+  if (visible && focus && view_.window.firstResponder != view_) [view_.window makeFirstResponder:view_];
+  return hadFocus;
 }
 
 void DisplaySession::SendCtrlAltDel() {
   if (rdpBackend_) rdpBackend_->SendCtrlAltDel();
 }
 
-void DisplaySession::Disconnect() {
+bool DisplaySession::Disconnect() {
+  bool hadFocus = view_ && ReleaseFocus();
   // Order matters: cut the view's input link first (synchronously, on the
   // main thread where input events are delivered), then stop the backend
   // without waiting for its worker, then drop the view.
@@ -302,11 +500,10 @@ void DisplaySession::Disconnect() {
     rdpBackend_.reset();  // the worker holds its own reference until it exits
   }
   if (view_) {
-    NSWindow* window = view_.window;
-    if (window && window.firstResponder == view_) [window makeFirstResponder:nil];
     [view_ removeFromSuperview];
     view_ = nil;
   }
+  return hadFocus;
 }
 
 }  // namespace nexus

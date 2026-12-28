@@ -25,8 +25,8 @@ export function registerSessionHandlers(): void {
   // windows used it. Terminals end with the session's own close().
   sessionManager.addTeardownHook(async (sessionId) => {
     editManager.closeForSession(sessionId);
-    // Queued transfers would otherwise each fail on their own against a dead session.
-    transferManager.cancelForSession(sessionId);
+    // Kept as paused, to retry once reconnected. Queued ones would otherwise each fail against a dead session.
+    transferManager.pauseForSession(sessionId);
     await portForwardManager.closeForSession(sessionId);
     sessionOwnership.forget(sessionId);
   });

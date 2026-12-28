@@ -95,6 +95,14 @@ function openSession(info: SessionInfo) {
   addOpenSession(info.sessionId);
 }
 
+/** One notice per server, so trying again replaces the last failure instead of piling another on top. */
+function failureToastId(
+  { name, host, port }: Pick<ConnectionProfileDTO, "name" | "host" | "port">,
+  profileId?: string,
+) {
+  return `connect-failed:${profileId ?? `${name}@${host}:${port}`}`;
+}
+
 function reportFailure(
   err: unknown,
   profile: Pick<ConnectionProfileDTO, "name" | "host" | "port" | "authType">,
@@ -104,6 +112,7 @@ function reportFailure(
   if (failure.cancelled) return;
   // Stays until dismissed: a sign-in failure is easy to miss otherwise, and looks like nothing happened.
   toast.error(failure.title, {
+    id: failureToastId(profile, profileId),
     description: failure.hint,
     duration: Infinity,
     action: failure.suggestEdit && profileId ? { label: "Edit", onClick: () => requestEdit(profileId) } : undefined,
@@ -125,6 +134,7 @@ export async function connectProfile(
   setConnecting(profile.id, true);
   try {
     const info = await ipc.session.connect({ profileId: profile.id, secret: secret || undefined });
+    toast.dismiss(failureToastId(profile, profile.id));
     openSession(info);
     return info;
   } catch (err) {
@@ -145,6 +155,7 @@ export async function connectInline(input: ConnectionInput, password?: string): 
       inlineProfile: { ...input, secret: password || undefined },
       secret: password || undefined,
     });
+    toast.dismiss(failureToastId(input));
     openSession(info);
     return info;
   } catch (err) {

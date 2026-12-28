@@ -136,33 +136,60 @@ describe("transfersReducer", () => {
   });
 });
 
-describe("groups, retry and the queue summary", () => {
-  it("tags known transfers with their folder group, copying the session once", () => {
-    const state = run([
-      { type: "add", item: item("a") },
-      { type: "add", item: item("b") },
-    ]);
-    const next = transfersReducer(state, {
-      type: "group",
-      groupId: "g",
-      groupName: "site",
-      transferIds: ["a", "b", "zz"],
-    });
-    expect(get(next, "a")).toMatchObject({ groupId: "g", groupName: "site" });
-    expect(get(next, "b")?.groupId).toBe("g");
-    expect(transfersReducer(next, { type: "group", groupId: "g", groupName: "site", transferIds: ["a"] })).toBe(next);
-  });
-
+describe("retry and the queue summary", () => {
   it("removes a finished transfer but never a pending one", () => {
     const state = run([
       { type: "add", item: item("bad") },
       { type: "add", item: item("run") },
       { type: "error", transferId: "bad", message: "x" },
     ]);
-    const next = transfersReducer(state, { type: "remove", transferId: "bad" });
+    const next = transfersReducer(state, { type: "remove", transferIds: ["bad"] });
     expect(get(next, "bad")).toBeUndefined();
     expect(next.owners.has("bad")).toBe(false);
-    expect(transfersReducer(state, { type: "remove", transferId: "run" })).toBe(state);
+    expect(transfersReducer(state, { type: "remove", transferIds: ["run", "nope"] })).toBe(state);
+  });
+
+  it("shows why a transfer stopped, and never counts a stopped one as done", () => {
+    const conflict = { reason: "destination-changed" as const, source: null, destination: null };
+    const state = run([
+      { type: "add", item: item("cut", { total: 100 }) },
+      { type: "add", item: item("ask") },
+      { type: "progress", transferId: "cut", transferred: 99, total: 100, bytesPerSec: 5 },
+      { type: "error", transferId: "cut", message: "Interrupted", status: "paused" },
+      { type: "error", transferId: "ask", message: "Changed", status: "conflict", conflict },
+      { type: "clearCompleted", sessionId: "s1" },
+    ]);
+    expect(get(state, "cut")).toMatchObject({ status: "paused", error: "Interrupted", bytesPerSec: 0 });
+    expect(get(state, "ask")).toMatchObject({ status: "conflict", conflict });
+    expect(summarizeQueue(state.sessions.get("s1")!.values())).toMatchObject({
+      done: 0,
+      pending: 0,
+      paused: 1,
+      conflicts: 1,
+      transferred: 0,
+    });
+  });
+
+  it("moves a retried transfer to the session it now runs on, and accepts its events there", () => {
+    let state = run([
+      { type: "add", item: item("t") },
+      { type: "error", transferId: "t", message: "x" },
+      { type: "update", item: item("t", { sessionId: "s2" }) },
+    ]);
+    expect(state.sessions.has("s1")).toBe(false);
+    state = run([{ type: "done", transferId: "t" }], state);
+    expect(get(state, "t", "s2")?.status).toBe("done");
+  });
+
+  it("keeps a tab's transfers with it through a reconnect", () => {
+    const state = run([
+      { type: "addMany", items: [item("a"), item("b", { sessionId: "s2" })] },
+      { type: "addMany", items: [item("a", { status: "active" })] }, // already known
+      { type: "moveSession", from: "s1", to: "s2" },
+    ]);
+    expect([...state.sessions.get("s2")!.keys()]).toEqual(["b", "a"]);
+    expect(get(state, "a", "s2")).toMatchObject({ sessionId: "s2", status: "queued" });
+    expect(state.owners.get("a")).toBe("s2");
   });
 
   it("sums progress, speed and time left over the batch", () => {

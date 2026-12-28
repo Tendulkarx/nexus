@@ -41,38 +41,44 @@ class DisplaySession {
 
   // Creates the child view, attaches it to `hostView` (the NSView* from
   // BrowserWindow.getNativeWindowHandle()) at `bounds`, and starts the
-  // protocol backend. `onStatus`/`onCertificateVerify` are called on the
-  // backend's worker thread. Returns false (after calling onStatus) on
+  // protocol backend with a remote desktop of size `desktop`. The view scales
+  // whatever size the server really shows to fit `bounds`.
+  // `onStatus`/`onCertificateVerify`/`onDesktop` are called on the backend's worker thread. Returns false (after calling onStatus) on
   // invalid input.
   bool Connect(const std::string& protocol, const std::string& host, int port, const std::string& username,
-               const std::string& secret, void* hostView, const DisplayBounds& bounds,
+               const std::string& secret, void* hostView, const DisplayBounds& bounds, const DesktopSize& desktop,
                std::function<void(bool connected, const std::string& message)> onStatus,
-               std::function<void(const std::string& fingerprint)> onCertificateVerify);
+               CertificateVerifyCallback onCertificateVerify, DesktopCallback onDesktop);
 
   // Moves the live view into another window's content view (pop-out/return)
   // without touching the RDP connection. Returns false if there is no view.
-  bool Attach(void* hostView, const DisplayBounds& bounds);
+  bool Attach(void* hostView, const DisplayBounds& bounds, const DesktopSize& desktop);
 
   // Removes the view from its window but keeps the connection running.
-  void Detach();
+  // Returns whether the view had the keyboard, so the caller can hand it to the page.
+  bool Detach();
 
-  void Resize(const DisplayBounds& bounds);
+  void Resize(const DisplayBounds& bounds, const DesktopSize& desktop);
 
   // Hides/shows the view (DOM overlays, hidden tabs). The connection and the
-  // remote desktop size are unaffected.
-  void SetVisible(bool visible);
+  // remote desktop size are unaffected. `focus` gives a shown view the
+  // keyboard. Returns whether a hidden view had it, like Detach.
+  bool SetVisible(bool visible, bool focus);
 
   void SendCtrlAltDel();
 
   // Answers a pending certificate-trust prompt — see RdpBackend::ResolveCertificateTrust.
-  void ResolveCertificateTrust(bool trusted);
+  bool ResolveCertificateTrust(uint32_t promptId, bool trusted);
 
   // Stops the backend (without waiting for its worker), cuts the view's input
-  // link synchronously, and removes/releases the view. Idempotent.
-  void Disconnect();
+  // link synchronously, and removes/releases the view. Idempotent. Returns
+  // whether the view had the keyboard, like Detach.
+  bool Disconnect();
 
  private:
   void PlaceView(const DisplayBounds& bounds);
+  // Releases held keys and gives up the keyboard; true if the view had it.
+  bool ReleaseFocus();
 
   std::string sessionId_;
   bool visible_ = true;

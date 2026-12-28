@@ -1,11 +1,22 @@
 import * as React from "react";
-import { RadioGroup, RadioGroupItem, Checkbox, Text, Label, Button, toast } from "@renderer/lib/ui";
+import { RadioGroup, RadioGroupItem, Checkbox, SegmentedControl, Text, Label, Button, toast } from "@renderer/lib/ui";
 import { ArrowUpIcon, ArrowDownIcon, Trash2Icon, AlertTriangleIcon, Loader2Icon, GitCompareIcon } from "lucide-react";
 import { ipc } from "@renderer/lib/ipc";
 import { friendlyFsError } from "@shared/error-message";
-import type { SyncActionType, SyncMode, SyncPlanEntry } from "@shared/ipc-contract";
+import type { SyncActionType, SyncExecuteResult, SyncMode, SyncPlanEntry, SyncResolution } from "@shared/ipc-contract";
 import { cn } from "@renderer/lib/cn";
 import { PaneDialog, PaneDialogClose } from "./pane-dialog";
+import {
+  choiceFor,
+  countPlan,
+  describeSide,
+  keptLocalNote,
+  leftoverRows,
+  resultHeadline,
+  reviewedEntries,
+  type LeftoverRow,
+  type SyncChoices,
+} from "./sync-review";
 
 // @codemirror/merge loads only when a diff is opened.
 const SyncDiffDialog = React.lazy(() => import("./sync-diff-dialog").then((m) => ({ default: m.SyncDiffDialog })));
@@ -21,7 +32,7 @@ interface SyncDialogProps {
 const MODE_OPTIONS: Array<{ value: SyncMode; label: string; description: string }> = [
   { value: "upload", label: "Upload only", description: "Mirror local → remote" },
   { value: "download", label: "Download only", description: "Mirror remote → local" },
-  { value: "two-way", label: "Two-way", description: "Propagate unambiguous changes both ways" },
+  { value: "two-way", label: "Two-way", description: "Copy new files both ways; you decide where both sides differ" },
 ];
 
 const ACTION_META: Record<SyncActionType, { icon: React.ReactNode; label: string; color: string }> = {
@@ -30,6 +41,18 @@ const ACTION_META: Record<SyncActionType, { icon: React.ReactNode; label: string
   "delete-local": { icon: <Trash2Icon className="size-3.5" />, label: "Delete local", color: "text-support-red" },
   "delete-remote": { icon: <Trash2Icon className="size-3.5" />, label: "Delete remote", color: "text-support-red" },
   conflict: { icon: <AlertTriangleIcon className="size-3.5" />, label: "Conflict", color: "text-support-yellow" },
+};
+
+const CHOICE_OPTIONS: Array<{ value: SyncResolution; label: string }> = [
+  { value: "local", label: "Local" },
+  { value: "remote", label: "Remote" },
+  { value: "skip", label: "Skip" },
+];
+
+const LEFTOVER_META: Record<LeftoverRow["status"], { label: string; color: string }> = {
+  failed: { label: "Failed", color: "text-support-red" },
+  changed: { label: "Not applied", color: "text-support-yellow" },
+  skipped: { label: "Skipped", color: "text-tertiary" },
 };
 
 function planKey(mode: SyncMode, deleteOrphans: boolean): string {
@@ -43,20 +66,26 @@ function newSyncId(): string {
 }
 
 /**
- * Preview, then run, a folder sync. While a run is going the dialog can't be
- * dismissed (so it never carries on invisibly); its only button is Stop Sync,
- * which cancels the run with sync:cancel (the syncId is ours).
+ * Preview, then run, a folder sync. Conflicts are skipped unless the user picks
+ * a side for each. A run that left anything undone keeps the dialog open and
+ * lists it all; a new preview is needed before running again. While a run is
+ * going the dialog can't be dismissed (so it never carries on invisibly); its
+ * only button is Stop Sync, which cancels the run with sync:cancel (the syncId
+ * is ours).
  */
 export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoot }: SyncDialogProps) {
   const [mode, setMode] = React.useState<SyncMode>("upload");
   const [deleteOrphans, setDeleteOrphans] = React.useState(false);
   const [entries, setEntries] = React.useState<SyncPlanEntry[] | null>(null);
+  const [keptLocal, setKeptLocal] = React.useState(0);
   const [previewedKey, setPreviewedKey] = React.useState<string | null>(null);
   const [isPreviewing, setIsPreviewing] = React.useState(false);
   const [runningId, setRunningId] = React.useState<string | null>(null);
   const [isStopping, setIsStopping] = React.useState(false);
   const [progress, setProgress] = React.useState<{ completed: number; total: number } | null>(null);
   const [diffEntry, setDiffEntry] = React.useState<SyncPlanEntry | null>(null);
+  const [choices, setChoices] = React.useState<SyncChoices>(new Map());
+  const [result, setResult] = React.useState<SyncExecuteResult | null>(null);
   const isExecuting = runningId !== null;
 
   React.useEffect(() => {
@@ -65,6 +94,8 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
       setPreviewedKey(null);
       setProgress(null);
       setDiffEntry(null);
+      setChoices(new Map());
+      setResult(null);
     }
   }, [open]);
 
@@ -83,8 +114,11 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
   async function handlePreview() {
     setIsPreviewing(true);
     try {
-      const result = await ipc.sync.plan({ sessionId, localRoot, remoteRoot, mode, deleteOrphans });
-      setEntries(result.entries);
+      const plan = await ipc.sync.plan({ sessionId, localRoot, remoteRoot, mode, deleteOrphans });
+      setEntries(plan.entries);
+      setKeptLocal(plan.keptLocal ?? 0);
+      setChoices(new Map());
+      setResult(null);
       setPreviewedKey(planKey(mode, deleteOrphans));
     } catch (err) {
       toast.error("Couldn't compare the folders", { description: friendlyFsError(err).title });
@@ -95,30 +129,24 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
 
   async function handleConfirm() {
     if (!entries || isExecuting) return;
-    const actionable = entries.filter((e) => e.action !== "conflict");
     const syncId = newSyncId();
     setRunningId(syncId);
     setIsStopping(false);
-    setProgress({ completed: 0, total: actionable.length });
+    setProgress({ completed: 0, total: countPlan(entries, choices).actions });
     try {
-      const result = await ipc.sync.execute({ sessionId, localRoot, remoteRoot, entries: actionable, syncId });
-      const failures = result.failed
-        .slice(0, 5)
-        .map((f) => `${f.relPath}: ${friendlyFsError(f.message).title}`)
-        .concat(result.failed.length > 5 ? [`…and ${result.failed.length - 5} more`] : [])
-        .join("\n");
-      if (result.canceled) {
-        toast.message(`Sync stopped — ${result.completed} of ${result.total} actions done`, {
-          description: failures || undefined,
-        });
-      } else if (result.failed.length === 0) {
-        toast.success(`Sync complete — ${result.completed} of ${result.total} actions`);
-      } else {
-        toast.error(`Sync finished: ${result.completed} of ${result.total} actions done`, {
-          description: failures,
-          duration: 15_000,
-        });
+      const outcome = await ipc.sync.execute({
+        sessionId,
+        localRoot,
+        remoteRoot,
+        entries: reviewedEntries(entries, choices),
+        syncId,
+      });
+      if (outcome.failed.length > 0 || outcome.skipped.length > 0) {
+        setResult(outcome);
+        setEntries(null);
+        return;
       }
+      toast.success(`Sync complete — ${outcome.completed} of ${outcome.total} actions`);
       onOpenChange(false);
     } catch (err) {
       toast.error("The sync failed", { description: friendlyFsError(err).title });
@@ -140,9 +168,8 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
   }
 
   const isStale = previewedKey !== planKey(mode, deleteOrphans);
-  const actionableCount = entries?.filter((e) => e.action !== "conflict").length ?? 0;
-  const conflictCount = entries?.filter((e) => e.action === "conflict").length ?? 0;
-  const confirmDisabled = !entries || isStale || isExecuting || actionableCount === 0;
+  const { actions: actionableCount, skipped: skippedCount } = countPlan(entries ?? [], choices);
+  const confirmDisabled = !entries || isStale || isPreviewing || isExecuting || actionableCount === 0;
 
   return (
     <>
@@ -162,7 +189,7 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
           ) : (
             <>
               <PaneDialogClose asChild>
-                <Button variant="filled">Cancel</Button>
+                <Button variant="filled">{result ? "Close" : "Cancel"}</Button>
               </PaneDialogClose>
               <Button variant="accent" disabled={confirmDisabled} onClick={() => void handleConfirm()}>
                 {`Sync ${actionableCount || ""}`.trim()}
@@ -201,6 +228,7 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
               onValueChange={(value) => {
                 setMode(value as SyncMode);
                 setEntries(null);
+                setResult(null);
               }}
             >
               {MODE_OPTIONS.map((option) => (
@@ -224,6 +252,7 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
               onCheckedChange={(checked) => {
                 setDeleteOrphans(checked === true);
                 setEntries(null);
+                setResult(null);
               }}
             />
             <span>
@@ -239,13 +268,21 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
             {entries && !isStale && (
               <Text variant="small" color="tertiary">
                 {actionableCount} action{actionableCount === 1 ? "" : "s"}
-                {conflictCount > 0 && `, ${conflictCount} conflict${conflictCount === 1 ? "" : "s"} (skipped)`}
+                {skippedCount > 0 && `, ${skippedCount} conflict${skippedCount === 1 ? "" : "s"} skipped`}
               </Text>
             )}
           </div>
 
+          {entries && !isStale && keptLocal > 0 && (
+            <Text variant="small" color="secondary" role="note">
+              {keptLocalNote(keptLocal)}
+            </Text>
+          )}
+
           <div className="border border-separator rounded-medium max-h-64 overflow-y-auto">
-            {!entries ? (
+            {result ? (
+              <SyncLeftovers result={result} />
+            ) : !entries ? (
               <div className="flex items-center justify-center h-24">
                 <Text variant="small" color="tertiary">
                   Preview a plan to see what would change.
@@ -254,12 +291,13 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
             ) : entries.length === 0 ? (
               <div className="flex items-center justify-center h-24">
                 <Text variant="small" color="tertiary">
-                  Nothing to do — both sides already match.
+                  {keptLocal > 0 ? "Nothing to copy." : "Nothing to do — both sides already match."}
                 </Text>
               </div>
             ) : (
               entries.map((entry) => {
                 const meta = ACTION_META[entry.action];
+                const isConflict = entry.action === "conflict";
                 return (
                   <div
                     key={entry.relPath}
@@ -269,12 +307,33 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
                     <Text variant="small" className={cn("shrink-0 w-24", meta.color)}>
                       {meta.label}
                     </Text>
-                    <Text variant="small" truncate className="flex-1 min-w-0 font-mono">
-                      {entry.relPath}
-                    </Text>
-                    <Text variant="small" color="tertiary" className="shrink-0">
-                      {entry.detail}
-                    </Text>
+                    <div className="flex-1 min-w-0 flex flex-col">
+                      <Text variant="small" truncate className="font-mono">
+                        {entry.relPath}
+                      </Text>
+                      {isConflict && (
+                        <Text variant="small" color="tertiary">
+                          Local: {describeSide(entry.local)}
+                          <br />
+                          Remote: {describeSide(entry.remote)}
+                        </Text>
+                      )}
+                    </div>
+                    {isConflict ? (
+                      <SegmentedControl
+                        size="small"
+                        className="shrink-0"
+                        aria-label={`Which copy of ${entry.relPath} to keep`}
+                        value={choiceFor(choices, entry.relPath)}
+                        disabled={isExecuting}
+                        onValueChange={(choice) => setChoices((prev) => new Map(prev).set(entry.relPath, choice))}
+                        options={CHOICE_OPTIONS}
+                      />
+                    ) : (
+                      <Text variant="small" color="tertiary" className="shrink-0">
+                        {entry.detail}
+                      </Text>
+                    )}
                     {entry.canDiff && (
                       <Button
                         variant="transparent"
@@ -304,7 +363,7 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
               </div>
               <div className="h-1 rounded-pill bg-control overflow-hidden">
                 <div
-                  className="h-full bg-accent rounded-pill transition-all duration-300"
+                  className="h-full bg-accent-fill rounded-pill transition-all duration-300"
                   style={{ width: `${progress.total > 0 ? (progress.completed / progress.total) * 100 : 0}%` }}
                 />
               </div>
@@ -325,5 +384,34 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
         </React.Suspense>
       )}
     </>
+  );
+}
+
+/** Everything a run didn't carry out, and why. */
+function SyncLeftovers({ result }: { result: SyncExecuteResult }) {
+  return (
+    <div role="status">
+      <Text variant="small-strong" className="block px-3 py-2 border-b border-separator">
+        {resultHeadline(result)}
+      </Text>
+      {leftoverRows(result).map((row, index) => (
+        <div
+          key={`${index}:${row.relPath}`}
+          className="flex items-start gap-2 px-3 py-1.5 border-b border-separator last:border-b-0"
+        >
+          <Text variant="small" className={cn("shrink-0 w-24", LEFTOVER_META[row.status].color)}>
+            {LEFTOVER_META[row.status].label}
+          </Text>
+          <div className="flex-1 min-w-0 flex flex-col">
+            <Text variant="small" className="font-mono break-all select-text">
+              {row.relPath}
+            </Text>
+            <Text variant="small" color="tertiary">
+              {row.message}
+            </Text>
+          </div>
+        </div>
+      ))}
+    </div>
   );
 }

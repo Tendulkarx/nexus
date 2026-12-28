@@ -36,7 +36,7 @@ import { toggleTheme } from "@renderer/lib/theme-actions";
 import { openLocalShell } from "@renderer/lib/local-shell";
 import { openTool, parseToolTab, TOOL_IDS, TOOL_INFO } from "@renderer/tools/tool-tabs";
 import { TOOL_ICONS } from "@renderer/tools/tool-view";
-import { Badge, Dialog, ProtocolBadge, ProtocolIcon, Text } from "@renderer/lib/ui";
+import { Badge, Dialog, ProtocolBadge, ProtocolIcon, Text, ToastNotices } from "@renderer/lib/ui";
 import type { ActivityLogEntry, ActivityLogEventType } from "@shared/ipc-contract";
 import { protocolLabel } from "@shared/protocols";
 import { useConnect } from "@renderer/connection-manager/use-connect";
@@ -48,7 +48,7 @@ function ToolIcon({ id }: { id: keyof typeof TOOL_ICONS }) {
 
 const itemClassName =
   "flex items-center gap-2 rounded-medium px-2.5 py-2 text-sm text-secondary cursor-default select-none " +
-  "data-[selected=true]:bg-accent/15 data-[selected=true]:text-accent " +
+  "data-[selected=true]:bg-control data-[selected=true]:text-primary " +
   "data-[disabled=true]:opacity-50 data-[disabled=true]:pointer-events-none";
 
 const groupClassName =
@@ -163,15 +163,17 @@ export function CommandPalette() {
         onOpenChange={setOpen}
         label="Command Palette"
         loop
+        className="flex max-h-[calc(100dvh-7rem)] flex-col"
         overlayClassName="fixed inset-0 z-50 bg-black/40"
         contentClassName="fixed left-1/2 top-24 z-50 w-[calc(100%-2rem)] max-w-xl -translate-x-1/2 rounded-card border border-field bg-popover shadow-xl outline-none overflow-hidden"
       >
         <CommandInput
           autoFocus
           placeholder="Search connections, sessions, actions..."
-          className="w-full border-b border-separator bg-transparent px-3.5 py-3 text-sm text-primary outline-none placeholder:text-tertiary"
+          className="w-full shrink-0 border-b border-separator bg-transparent px-3.5 py-3 text-sm text-primary outline-none placeholder:text-tertiary"
         />
-        <CommandList className="max-h-96 overflow-y-auto p-1.5">
+        <ToastNotices className="border-t-0 border-b" />
+        <CommandList className="max-h-96 min-h-0 overflow-y-auto p-1.5">
           <CommandEmpty className="py-8 text-center text-sm text-tertiary">No results found.</CommandEmpty>
 
           {order.length > 0 && (

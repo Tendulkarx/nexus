@@ -4,6 +4,7 @@ import { TriangleAlertIcon, XIcon } from "lucide-react";
 import { cn } from "../cn";
 import { useNativeOverlay } from "../native-overlay-store";
 import { Button } from "./primitives";
+import { ToastNotices } from "./toast";
 
 const SIZE_CLASSES = {
   small: "max-w-sm",
@@ -34,6 +35,8 @@ interface DialogProps {
   cancelLabel?: string;
   /** Shown at the left of the button row (e.g. a "Remember password" checkbox). */
   footerAccessory?: React.ReactNode;
+  /** Puts the keyboard focus back when the dialog closes. Without it the focus is lost to the page. */
+  onCloseFocus?: () => void;
   children: React.ReactNode;
 }
 
@@ -56,12 +59,13 @@ export function Dialog({
   hideCancel = false,
   cancelLabel = "Cancel",
   footerAccessory,
+  onCloseFocus,
   children,
 }: DialogProps) {
   useNativeOverlay(open); // hides the native Remote Desktop view, which would otherwise cover this
 
   const footer = confirmLabel ? (
-    <div className="flex items-center justify-end gap-2 border-t border-separator px-4 py-3">
+    <div className="flex shrink-0 items-center justify-end gap-2 border-t border-separator px-4 py-3">
       {footerAccessory && <div className="mr-auto flex min-w-0 items-center">{footerAccessory}</div>}
       {!hideCancel && (
         <RxDialog.Close asChild>
@@ -79,7 +83,7 @@ export function Dialog({
     </div>
   ) : null;
 
-  const body = <div className="max-h-[70vh] overflow-y-auto">{children}</div>;
+  const body = <div className="max-h-[70vh] min-h-0 overflow-y-auto">{children}</div>;
 
   return (
     <RxDialog.Root open={open} onOpenChange={onOpenChange}>
@@ -88,12 +92,17 @@ export function Dialog({
         <RxDialog.Content
           // Without a description Radix wants aria-describedby explicitly unset, or it logs a warning.
           {...(description ? {} : { "aria-describedby": undefined })}
+          onCloseAutoFocus={(e) => {
+            if (!onCloseFocus) return;
+            e.preventDefault();
+            onCloseFocus();
+          }}
           className={cn(
-            "fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 rounded-card border border-field bg-popover shadow-xl outline-none",
+            "fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 flex max-h-[calc(100dvh-1rem)] flex-col rounded-card border border-field bg-popover shadow-xl outline-none",
             SIZE_CLASSES[size],
           )}
         >
-          <div className="flex items-start justify-between gap-3 border-b border-separator px-4 py-3">
+          <div className="flex shrink-0 items-start justify-between gap-3 border-b border-separator px-4 py-3">
             <div className="flex min-w-0 flex-col gap-0.5">
               <RxDialog.Title className="text-sm font-semibold text-primary">{title}</RxDialog.Title>
               {description && (
@@ -109,6 +118,7 @@ export function Dialog({
 
           {form ? (
             <form
+              className="flex min-h-0 flex-col"
               noValidate
               onSubmit={(e) => {
                 e.preventDefault();
@@ -116,11 +126,13 @@ export function Dialog({
               }}
             >
               {body}
+              <ToastNotices />
               {footer}
             </form>
           ) : (
             <>
               {body}
+              <ToastNotices />
               {footer}
             </>
           )}
@@ -159,7 +171,7 @@ export function AlertDialog({
         <RxAlertDialog.Overlay className="fixed inset-0 z-50 bg-black/40" />
         <RxAlertDialog.Content
           className={cn(
-            "fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 -translate-y-1/2 rounded-card border p-4 shadow-xl outline-none",
+            "fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] max-w-sm max-h-[calc(100dvh-1rem)] overflow-y-auto -translate-x-1/2 -translate-y-1/2 rounded-card border p-4 shadow-xl outline-none",
             danger ? "border-support-red ring-2 ring-support-red/40 bg-popover" : "border-field bg-popover",
           )}
         >
@@ -176,6 +188,7 @@ export function AlertDialog({
               {description}
             </RxAlertDialog.Description>
           )}
+          <ToastNotices className="mt-3 rounded-medium border-t-0 px-3" />
           <div className="mt-4 flex items-center justify-end gap-2">
             <RxAlertDialog.Cancel asChild>
               <Button variant="filled">Cancel</Button>
