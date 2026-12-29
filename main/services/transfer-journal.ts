@@ -1,6 +1,6 @@
 /**
  * transfers.json: unfinished transfers, so an interrupted one can be offered again after a restart. Holds paths,
- * sizes, times and which server it was, never contents, passwords or temp file names.
+ * sizes, times, a content fingerprint and an opaque temp token, never contents or credentials.
  *
  * The file may lag behind by a few seconds. That's safe: a transfer that finished just before a crash comes back as
  * paused, and retrying it finds the destination changed and asks.
@@ -31,6 +31,9 @@ export interface StoredTransfer {
   groupName?: string;
   origin?: TransferOrigin;
   expected: TransferExpectation;
+  resumeFingerprint?: string;
+  resumeToken?: string;
+  resumeStagedPath?: string;
   /** Why it stopped, if it had. */
   message?: string;
 }
@@ -52,7 +55,8 @@ export function encodeTransfers(transfers: readonly StoredTransfer[]): TransferF
   const indexes = new Map<string, number>();
   const records = transfers.map(({ origin, message, ...rest }): StoredRecord => {
     const record: StoredRecord = { ...rest };
-    if (message) record.message = message.slice(0, MAX_MESSAGE);
+    if (message)
+      record.message = message.startsWith("Partial needs review (") ? message : message.slice(0, MAX_MESSAGE);
     if (!origin) return record;
     const key = JSON.stringify(origin);
     let index = indexes.get(key);
@@ -108,6 +112,13 @@ export function decodeTransfers(file: unknown): StoredTransfer[] {
     if (localPath.includes("\0") || remotePath.includes("\0")) continue;
     seen.add(id);
     const expected: Record<string, unknown> = isObject(raw.expected) ? raw.expected : {};
+    const resumeFingerprint =
+      typeof raw.resumeFingerprint === "string" && /^[a-f0-9]{64}$/.test(raw.resumeFingerprint)
+        ? raw.resumeFingerprint
+        : undefined;
+    const resumeToken =
+      typeof raw.resumeToken === "string" && /^[a-f0-9-]{36}$/.test(raw.resumeToken) ? raw.resumeToken : undefined;
+    const resumeStagedPath = text(raw.resumeStagedPath);
     transfers.push({
       id,
       sessionId: text(raw.sessionId) ?? "restored",
@@ -119,6 +130,11 @@ export function decodeTransfers(file: unknown): StoredTransfer[] {
       groupName: text(raw.groupName),
       origin: typeof raw.origin === "number" ? origins[raw.origin] : undefined,
       expected: { source: readStamp(expected.source), destination: readStamp(expected.destination) },
+      ...(resumeToken && {
+        resumeToken,
+        ...(resumeFingerprint && { resumeFingerprint }),
+        ...(resumeStagedPath && !resumeStagedPath.includes("\0") && { resumeStagedPath }),
+      }),
       message: text(raw.message),
     });
   }

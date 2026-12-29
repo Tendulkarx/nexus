@@ -1,7 +1,8 @@
 import { describe, it, expect, vi } from "vitest";
 
-import { buildGrepCommand, parseGrepOutput, searchRemote } from "./remote-search.js";
+import { buildGrepCommand, parseGrepOutput, searchRemote, searchRemoteNames } from "./remote-search.js";
 import type { SshSession } from "./sessions/ssh-session.js";
+import type { BaseSession } from "./sessions/base-session.js";
 
 describe("buildGrepCommand", () => {
   it("builds a recursive, fixed-string, binary-skipping grep piped through head", () => {
@@ -51,9 +52,7 @@ describe("parseGrepOutput", () => {
 
   it("handles content that itself contains colons", () => {
     const stdout = "config.yml:5:key: value: with colons\n";
-    expect(parseGrepOutput(stdout)).toEqual([
-      { path: "config.yml", line: 5, snippet: "key: value: with colons" },
-    ]);
+    expect(parseGrepOutput(stdout)).toEqual([{ path: "config.yml", line: 5, snippet: "key: value: with colons" }]);
   });
 });
 
@@ -106,5 +105,62 @@ describe("searchRemote", () => {
     const result = await searchRemote(session, "/tmp", "line", 2);
     expect(result.matches).toHaveLength(2);
     expect(result.truncated).toBe(true);
+  });
+});
+
+describe("searchRemoteNames", () => {
+  function fakeNameSession(
+    entries: Record<string, Array<{ name: string; path: string; isDir: boolean; symlink?: boolean }>>,
+  ) {
+    return {
+      list: vi.fn(async (folder: string) => ({ path: folder, entries: entries[folder] ?? [] })),
+    } as unknown as BaseSession;
+  }
+
+  it("recursively finds names on FTP and SFTP-style filesystem sessions", async () => {
+    const session = fakeNameSession({
+      "/srv": [
+        { name: "Report.txt", path: "/srv/Report.txt", isDir: false },
+        { name: "reports", path: "/srv/reports", isDir: true },
+      ],
+      "/srv/reports": [{ name: "report-2026.csv", path: "/srv/reports/report-2026.csv", isDir: false }],
+    });
+
+    await expect(searchRemoteNames(session, "/srv", "REPORT", 20)).resolves.toEqual({
+      nameMatches: [
+        { path: "/srv/Report.txt", isDir: false },
+        { path: "/srv/reports", isDir: true },
+        { path: "/srv/reports/report-2026.csv", isDir: false },
+      ],
+      truncated: false,
+    });
+  });
+
+  it("returns no matches for blank names and stops on cancellation", async () => {
+    const session = fakeNameSession({ "/srv": [] });
+    await expect(searchRemoteNames(session, "/srv", "  ")).resolves.toEqual({
+      nameMatches: [],
+      truncated: false,
+    });
+
+    const controller = new AbortController();
+    controller.abort();
+    await expect(searchRemoteNames(session, "/srv", "x", 20, controller.signal)).rejects.toMatchObject({
+      name: "AbortError",
+    });
+  });
+
+  it("does not follow symlinks and reports resource truncation", async () => {
+    const session = fakeNameSession({
+      "/srv": [
+        { name: "link", path: "/srv/link", isDir: true, symlink: true },
+        { name: "result", path: "/srv/result", isDir: false },
+      ],
+    });
+
+    await expect(searchRemoteNames(session, "/srv", "result", 1)).resolves.toEqual({
+      nameMatches: [{ path: "/srv/result", isDir: false }],
+      truncated: false,
+    });
   });
 });

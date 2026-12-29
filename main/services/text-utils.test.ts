@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 
-import { isBinaryContent, looksLikeTextByName } from "./text-utils.js";
+import { isBinaryContent, isUtf8, looksLikeTextByName, toTextPreview } from "./text-utils.js";
 
 describe("isBinaryContent", () => {
   it("treats a buffer with a NUL byte as binary", () => {
@@ -17,6 +17,28 @@ describe("isBinaryContent", () => {
 
   it("treats a compiled binary's opening bytes (which include a NUL) as binary", () => {
     expect(isBinaryContent(Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x00, 0x01, 0x00]))).toBe(true);
+  });
+});
+
+describe("toTextPreview", () => {
+  it("refuses bytes that are not valid UTF-8 instead of corrupting an encoding", () => {
+    const preview = toTextPreview(Buffer.from([0xff, 0xfe, 0xfd]));
+    expect(preview.isBinary).toBe(true);
+    expect(preview.text).toBe("");
+  });
+
+  it("recognizes valid UTF-8 text", () => {
+    expect(isUtf8(Buffer.from("héllo\n", "utf-8"))).toBe(true);
+  });
+
+  it("trims a partial multibyte character at a preview boundary", () => {
+    const buffer = Buffer.alloc(256 * 1024);
+    buffer.fill(0x61);
+    const emoji = Buffer.from("😀");
+    emoji.copy(buffer, buffer.length - 2);
+    const preview = toTextPreview(buffer);
+    expect(preview.isBinary).toBe(false);
+    expect(preview.text.endsWith("😀")).toBe(false);
   });
 });
 

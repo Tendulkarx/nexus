@@ -3,7 +3,7 @@ import { Button, Input, Text, ScrollArea } from "@renderer/lib/ui";
 import { SearchIcon, Loader2Icon, AlertCircleIcon, FolderIcon } from "lucide-react";
 import { ipc } from "@renderer/lib/ipc";
 import { friendlyFsError } from "@shared/error-message";
-import type { SearchMatch } from "@shared/ipc-contract";
+import type { NameSearchMatch, SearchMatch } from "@shared/ipc-contract";
 import { PaneDialog, PaneDialogClose } from "./pane-dialog";
 
 interface SearchDialogProps {
@@ -14,6 +14,7 @@ interface SearchDialogProps {
   onOpenMatch: (match: SearchMatch) => void;
   /** Shows the file's folder in the pane instead. */
   onNavigate: (path: string) => void;
+  supportsContent: boolean;
 }
 
 function parentDir(filePath: string): string {
@@ -24,39 +25,64 @@ function parentDir(filePath: string): string {
 type SearchState =
   | { status: "idle" }
   | { status: "running"; run: number }
-  | { status: "done"; matches: SearchMatch[]; truncated: boolean }
+  | {
+      status: "done";
+      kind: "names" | "contents";
+      matches: SearchMatch[];
+      nameMatches: NameSearchMatch[];
+      truncated: boolean;
+    }
   | { status: "error"; message: string }
   | { status: "canceled" };
 
 /**
- * Recursive content search within the current remote directory — sftp/ssh
- * sessions only (see remote-search.ts). A running search can be cancelled:
- * remote:search has no abort, so the remote command finishes on its own and
- * its result is ignored.
+ * Recursive name or content search within the current remote directory.
+ * Names work across file sessions; contents work over SSH/SFTP.
  */
-export function SearchDialog({ sessionId, rootPath, onClose, onOpenMatch, onNavigate }: SearchDialogProps) {
+export function SearchDialog({
+  sessionId,
+  rootPath,
+  onClose,
+  onOpenMatch,
+  onNavigate,
+  supportsContent,
+}: SearchDialogProps) {
   const [query, setQuery] = React.useState("");
+  const [kind, setKind] = React.useState<"names" | "contents">(supportsContent ? "contents" : "names");
   const [state, setState] = React.useState<SearchState>({ status: "idle" });
   const runRef = React.useRef(0);
+  const activeSearchId = React.useRef<string | null>(null);
   const running = state.status === "running";
 
   // Closing the dialog counts as cancelling: a late result has nowhere to go.
   React.useEffect(
     () => () => {
+      if (activeSearchId.current) {
+        void ipc.remote.cancelSearch({ sessionId, searchId: activeSearchId.current });
+      }
       runRef.current++;
     },
-    [],
+    [sessionId],
   );
 
   function runSearch() {
     const trimmed = query.trim();
     if (!trimmed || running) return;
     const run = ++runRef.current;
+    const searchId = `${Date.now()}-${run}`;
+    activeSearchId.current = searchId;
     setState({ status: "running", run });
     ipc.remote
-      .search({ sessionId, path: rootPath, query: trimmed })
+      .search({ sessionId, path: rootPath, query: trimmed, kind, searchId })
       .then((data) => {
-        if (runRef.current === run) setState({ status: "done", matches: data.matches, truncated: data.truncated });
+        if (runRef.current === run)
+          setState({
+            status: "done",
+            kind,
+            matches: data.matches,
+            nameMatches: data.nameMatches ?? [],
+            truncated: data.truncated,
+          });
       })
       .catch((err) => {
         if (runRef.current === run) setState({ status: "error", message: friendlyFsError(err).title });
@@ -64,6 +90,10 @@ export function SearchDialog({ sessionId, rootPath, onClose, onOpenMatch, onNavi
   }
 
   function cancelSearch() {
+    if (activeSearchId.current) {
+      void ipc.remote.cancelSearch({ sessionId, searchId: activeSearchId.current });
+    }
+    activeSearchId.current = null;
     runRef.current++;
     setState({ status: "canceled" });
   }
@@ -84,7 +114,9 @@ export function SearchDialog({ sessionId, rootPath, onClose, onOpenMatch, onNavi
       results = (
         <div className="flex items-center justify-center h-full p-6 text-center">
           <Text variant="small" color="tertiary">
-            Searches file contents recursively within this folder.
+            {kind === "contents"
+              ? "Searches file contents recursively within this folder."
+              : "Searches file and folder names recursively within this folder."}
           </Text>
         </div>
       );
@@ -112,6 +144,40 @@ export function SearchDialog({ sessionId, rootPath, onClose, onOpenMatch, onNavi
       );
       break;
     case "done":
+      if (state.kind === "names") {
+        results =
+          state.nameMatches.length === 0 ? (
+            <div className="flex items-center justify-center h-full">
+              <Text variant="small" color="tertiary">
+                No matches found.
+              </Text>
+            </div>
+          ) : (
+            <ScrollArea className="h-full">
+              {state.nameMatches.map((m, i) => (
+                <button
+                  key={`${m.path}:${i}`}
+                  type="button"
+                  className="w-full flex items-center gap-2 px-3 py-1.5 border-b border-separator last:border-b-0 hover:bg-control-subtle outline-none text-left"
+                  onClick={() => {
+                    onNavigate(m.isDir ? m.path : parentDir(m.path));
+                    onClose();
+                  }}
+                >
+                  {m.isDir ? (
+                    <FolderIcon className="size-3.5 shrink-0 text-tertiary" />
+                  ) : (
+                    <SearchIcon className="size-3.5 shrink-0 text-tertiary" />
+                  )}
+                  <Text variant="small" truncate className="font-mono">
+                    {m.path}
+                  </Text>
+                </button>
+              ))}
+            </ScrollArea>
+          );
+        break;
+      }
       results =
         state.matches.length === 0 ? (
           <div className="flex items-center justify-center h-full">
@@ -176,6 +242,30 @@ export function SearchDialog({ sessionId, rootPath, onClose, onOpenMatch, onNavi
       }
     >
       <div className="px-4 py-3 flex flex-col gap-3">
+        <div className="flex items-center gap-1" aria-label="Search type">
+          <Button
+            variant={kind === "names" ? "filled" : "transparent"}
+            size="small"
+            onClick={() => {
+              setKind("names");
+              setState({ status: "idle" });
+            }}
+          >
+            Names
+          </Button>
+          {supportsContent && (
+            <Button
+              variant={kind === "contents" ? "filled" : "transparent"}
+              size="small"
+              onClick={() => {
+                setKind("contents");
+                setState({ status: "idle" });
+              }}
+            >
+              Contents
+            </Button>
+          )}
+        </div>
         <form
           className="flex items-center gap-2"
           onSubmit={(e) => {
@@ -186,7 +276,7 @@ export function SearchDialog({ sessionId, rootPath, onClose, onOpenMatch, onNavi
           <Input
             autoFocus
             aria-label="Text to search for"
-            placeholder="Text to search for…"
+            placeholder={kind === "names" ? "File or folder name…" : "Text to search for…"}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             className="font-mono text-xs"

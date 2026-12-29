@@ -56,6 +56,10 @@ export class SessionOwnership {
     return this.owners.get(sessionId)?.has(ownerId) ?? false;
   }
 
+  hasOwners(sessionId: string): boolean {
+    return (this.owners.get(sessionId)?.size ?? 0) > 0;
+  }
+
   /**
    * Drops one window's claim on a session (it handed the session to a
    * popped-out window). Orphans the session if no window is left.

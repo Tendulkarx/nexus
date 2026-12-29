@@ -11,8 +11,8 @@
  * the transfer falls back to streams on the session's shared channel, aborted
  * through stream.pipeline's AbortSignal.
  *
- * Atomicity: a download is written to "<dest>.nexus-part" and renamed into
- * place only once complete. An upload goes to ".<name>.<random>.nexus-part" next to the
+ * Atomicity: a download is written to a transfer-specific part and renamed
+ * into place only once complete. An upload goes to a private part beside the
  * target and is renamed over it (posix-rename@openssh.com when offered; else a
  * backup-and-swap that restores the original on failure), after copying the
  * original file's permission bits onto it. A symlinked target is resolved
@@ -30,6 +30,15 @@ import { pipeline } from "stream/promises";
 import { logger } from "../../logger.js";
 
 import { TransferCanceledError, type BeforeReplace, type ProgressCallback } from "./base-session.js";
+import {
+  hashFile,
+  hashReadable,
+  localResumePartPath,
+  PartialNeedsReviewError,
+  registerResume,
+  remoteResumePartPath,
+  type TransferResumeContext,
+} from "./transfer-resume.js";
 
 import type { TransferFileStamp } from "@shared/ipc-contract";
 import type { SFTPWrapper, Stats } from "ssh2";
@@ -173,7 +182,7 @@ function fastTransfer(
   });
 }
 
-/** Stream copy on the shared channel (no spare channel available); abort goes through pipeline's signal. */
+/** Stream copy for resumable transfers and the shared-channel fallback; abort goes through pipeline's signal. */
 async function streamTransfer(
   kind: "get" | "put",
   channel: SftpChannel,
@@ -181,10 +190,12 @@ async function streamTransfer(
   dst: string,
   onProgress: ProgressCallback,
   signal: AbortSignal,
+  offset = 0,
+  exclusive = false,
 ): Promise<void> {
   if (signal.aborted) throw new TransferCanceledError();
   const total = kind === "get" ? (await stat(channel, src)).size : (await fsp.stat(src)).size;
-  let transferred = 0;
+  let transferred = offset;
   const counter = new Transform({
     transform(chunk: Buffer, _enc, cb) {
       transferred += chunk.length;
@@ -194,9 +205,16 @@ async function streamTransfer(
   });
   const source =
     kind === "get"
-      ? channel.createReadStream(src, { highWaterMark: FALLBACK_CHUNK })
-      : fs.createReadStream(src, { highWaterMark: FALLBACK_CHUNK });
-  const sink = kind === "get" ? fs.createWriteStream(dst) : channel.createWriteStream(dst);
+      ? channel.createReadStream(src, { highWaterMark: FALLBACK_CHUNK, ...(offset > 0 && { start: offset }) })
+      : fs.createReadStream(src, { highWaterMark: FALLBACK_CHUNK, ...(offset > 0 && { start: offset }) });
+  const sink =
+    kind === "get"
+      ? fs.createWriteStream(dst, {
+          ...(offset > 0 ? { flags: "r+", start: offset } : exclusive ? { flags: "wx" } : {}),
+        })
+      : channel.createWriteStream(dst, {
+          ...(offset > 0 ? { flags: "r+", start: offset } : exclusive ? { flags: "wx" } : {}),
+        });
   try {
     await pipeline(source, counter, sink, { signal });
   } catch (err) {
@@ -225,10 +243,12 @@ function copy(
   dst: string,
   onProgress: ProgressCallback,
   signal: AbortSignal,
+  offset = 0,
+  sequential = false,
 ): Promise<void> {
-  return dedicated
+  return dedicated && offset === 0 && !sequential
     ? fastTransfer(kind, channel, src, dst, onProgress, signal)
-    : streamTransfer(kind, channel, src, dst, onProgress, signal);
+    : streamTransfer(kind, channel, src, dst, onProgress, signal, offset, sequential);
 }
 
 export async function sftpDownload(
@@ -238,18 +258,44 @@ export async function sftpDownload(
   onProgress: ProgressCallback,
   signal: AbortSignal,
   beforeReplace?: BeforeReplace,
+  resume?: TransferResumeContext,
 ): Promise<void> {
   if (signal.aborted) throw new TransferCanceledError();
-  const part = localPath + PART_SUFFIX;
+  let part = localPath + PART_SUFFIX;
+  let fingerprint: string | null = null;
   try {
-    await withChannel(channels, (channel, dedicated) =>
-      copy("get", channel, dedicated, remotePath, part, onProgress, signal),
-    );
+    await withChannel(channels, async (channel, dedicated) => {
+      const total = resume ? (await stat(channel, remotePath)).size : 0;
+      const resumeState = resume
+        ? await downloadResume(channel, remotePath, localPath, total, resume, signal)
+        : { partPath: localPath + PART_SUFFIX, offset: 0, fingerprint: null };
+      part = resumeState.partPath;
+      fingerprint = resumeState.fingerprint;
+      if (resumeState.offset === 0 || resumeState.offset < total) {
+        await copy(
+          "get",
+          channel,
+          dedicated,
+          remotePath,
+          part,
+          onProgress,
+          signal,
+          resumeState.offset,
+          resume !== undefined,
+        );
+      } else {
+        onProgress(total, total);
+      }
+      return resumeState;
+    });
+    if (fingerprint && (await hashFile(part, 0, undefined, signal)) !== fingerprint) {
+      throw new Error("The staged download did not match the source; nothing was replaced.");
+    }
     await beforeReplace?.();
     if (signal.aborted) throw new TransferCanceledError();
     await fsp.rename(part, localPath);
   } catch (err) {
-    await fsp.rm(part, { force: true }).catch(() => undefined);
+    if (!resume) await fsp.rm(part, { force: true }).catch(() => undefined);
     throw err;
   }
 }
@@ -316,6 +362,109 @@ export async function replaceRemote(
   await unlink(channel, backup).catch((err) => logger.warn("sftp", "Couldn't remove upload backup", { backup, err }));
 }
 
+async function localPartSize(filePath: string): Promise<number | null> {
+  try {
+    const stat = await fsp.lstat(filePath);
+    return stat.isFile() ? stat.size : -1;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+async function remotePartSize(channel: SftpChannel, remotePath: string): Promise<number | null> {
+  try {
+    const stat = await lstat(channel, remotePath);
+    return stat.isFile() ? stat.size : -1;
+  } catch (err) {
+    if (isNoSuchFile(err)) return null;
+    throw err;
+  }
+}
+
+async function downloadResume(
+  channel: SftpChannel,
+  remotePath: string,
+  localPath: string,
+  total: number,
+  resume: TransferResumeContext | undefined,
+  signal: AbortSignal,
+): Promise<{ partPath: string; offset: number; fingerprint: string | null }> {
+  if (!resume) return { partPath: localPath + PART_SUFFIX, offset: 0, fingerprint: null };
+  const fingerprint = await hashReadable(channel.createReadStream(remotePath), signal);
+  const state = await registerResume(resume, fingerprint, "local", (token) => localResumePartPath(localPath, token));
+  const partPath = localResumePartPath(localPath, state.token);
+  const size = await localPartSize(partPath).catch(() => {
+    throw new PartialNeedsReviewError("local", partPath, "The partial could not be inspected.");
+  });
+  if (size === null) {
+    if (state.needsSave) await resume.save(fingerprint, state.token, partPath);
+    return { partPath, offset: 0, fingerprint };
+  }
+  if (state.previouslyRecorded && size > 0 && size <= total) {
+    try {
+      const [remotePrefix, localPrefix] = await Promise.all([
+        hashReadable(channel.createReadStream(remotePath, { start: 0, end: size - 1 }), signal),
+        hashFile(partPath, 0, undefined, signal),
+      ]);
+      if (remotePrefix === localPrefix) return { partPath, offset: size, fingerprint };
+    } catch {
+      if (signal.aborted) throw new TransferCanceledError();
+      throw new PartialNeedsReviewError("local", partPath, "The partial could not be verified.");
+    }
+  }
+  throw new PartialNeedsReviewError("local", partPath, "The existing partial could not be safely resumed.");
+}
+
+async function uploadResume(
+  channel: SftpChannel,
+  localPath: string,
+  remotePath: string,
+  total: number,
+  resume: TransferResumeContext | undefined,
+  signal: AbortSignal,
+): Promise<{ temp: string | null; offset: number; fingerprint: string | null }> {
+  if (!resume) return { temp: null, offset: 0, fingerprint: null };
+  const fingerprint = await hashFile(localPath, 0, undefined, signal);
+  if (resume.token && !resume.stagedPath) {
+    throw new PartialNeedsReviewError(
+      "remote",
+      remoteResumePartPath(remotePath, resume.token),
+      "The original staging location was not recorded and may have been beside a previous symlink target. After review, start a new transfer.",
+    );
+  }
+  if (resume.token && resume.stagedPath && resume.stagedPath !== remoteResumePartPath(remotePath, resume.token)) {
+    const oldPath = resume.stagedPath;
+    const oldSize = await remotePartSize(channel, oldPath).catch(() => {
+      throw new PartialNeedsReviewError("remote", oldPath, "The original staging location could not be inspected.");
+    });
+    if (oldSize !== null) throw new PartialNeedsReviewError("remote", oldPath, "The staging location changed.");
+    resume = { ...resume, stagedPath: undefined };
+  }
+  const state = await registerResume(resume, fingerprint, "remote", (token) => remoteResumePartPath(remotePath, token));
+  const temp = remoteResumePartPath(remotePath, state.token);
+  const size = await remotePartSize(channel, temp).catch(() => {
+    throw new PartialNeedsReviewError("remote", temp, "The partial could not be inspected.");
+  });
+  if (size === null) {
+    if (state.needsSave) await resume.save(fingerprint, state.token, temp);
+    return { temp, offset: 0, fingerprint };
+  }
+  if (state.previouslyRecorded && size > 0 && size <= total) {
+    try {
+      const [sourcePrefix, remotePrefix] = await Promise.all([
+        hashFile(localPath, 0, size - 1, signal),
+        hashReadable(channel.createReadStream(temp), signal),
+      ]);
+      if (sourcePrefix === remotePrefix) return { temp, offset: size, fingerprint };
+    } catch {
+      if (signal.aborted) throw new TransferCanceledError();
+      throw new PartialNeedsReviewError("remote", temp, "The partial could not be verified.");
+    }
+  }
+  throw new PartialNeedsReviewError("remote", temp, "The existing partial could not be safely resumed.");
+}
+
 /** ".<name>.<random>.nexus-part" beside the target: hidden, and unique so two uploads to one file can't collide. */
 export function uploadTempPath(target: string): string {
   return posix.join(
@@ -348,22 +497,52 @@ export async function sftpUpload(
   onProgress: ProgressCallback,
   signal: AbortSignal,
   beforeReplace?: BeforeReplace,
+  resume?: TransferResumeContext,
 ): Promise<void> {
   if (signal.aborted) throw new TransferCanceledError();
   const state: { temp: string | null } = { temp: null };
   try {
     await withChannel(channels, async (channel, dedicated) => {
       const target = await resolveUploadTarget(channel, remotePath);
-      const temp = uploadTempPath(target.path);
+      const resumeState = await uploadResume(
+        channel,
+        localPath,
+        target.path,
+        (await fsp.stat(localPath)).size,
+        resume,
+        signal,
+      );
+      const temp = resumeState.temp ?? uploadTempPath(target.path);
       state.temp = temp;
-      try {
-        await copy("put", channel, dedicated, localPath, temp, onProgress, signal);
-      } catch (err) {
-        // A writable file in a folder we can't create files in (e.g. a group-writable config under
-        // /etc). Writing it in place would truncate it first, so say why it can't be replaced instead.
-        if (!target.existed || signal.aborted || !(await tempRefused(channels, temp, err))) throw err;
-        logger.warn("sftp", "Can't create a temp file beside the target; leaving it alone", { remotePath, err });
-        throw new StagedReplaceError(target.path);
+      const total = (await fsp.stat(localPath)).size;
+      if (resumeState.offset === 0 || resumeState.offset < total) {
+        try {
+          await copy(
+            "put",
+            channel,
+            dedicated,
+            localPath,
+            temp,
+            onProgress,
+            signal,
+            resumeState.offset,
+            resume !== undefined,
+          );
+        } catch (err) {
+          // A writable file in a folder we can't create files in (e.g. a group-writable config under
+          // /etc). Writing it in place would truncate it first, so say why it can't be replaced instead.
+          if (!target.existed || signal.aborted || !(await tempRefused(channels, temp, err))) throw err;
+          logger.warn("sftp", "Can't create a temp file beside the target; leaving it alone", { remotePath, err });
+          throw new StagedReplaceError(target.path);
+        }
+      } else {
+        onProgress(resumeState.offset, total);
+      }
+      if (
+        resumeState.fingerprint &&
+        (await hashReadable(channel.createReadStream(temp), signal)) !== resumeState.fingerprint
+      ) {
+        throw new Error("The staged upload did not match the source; nothing was replaced.");
       }
       if (signal.aborted) throw new TransferCanceledError();
       if (target.mode !== null) {
@@ -378,7 +557,7 @@ export async function sftpUpload(
       state.temp = null;
     });
   } catch (err) {
-    if (state.temp) {
+    if (state.temp && !resume) {
       // The transfer channel may be gone (cancel ends it), so clean up over the shared one.
       const leftover = state.temp;
       await Promise.resolve()

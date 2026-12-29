@@ -29,10 +29,12 @@ import { sessionManager } from "./services/session-manager.js";
 import { terminalService } from "./services/terminal-service.js";
 import { scanService } from "./services/tools/scan-service.js";
 import { homebrewService } from "./services/tools/homebrew.js";
+import { remoteLogService } from "./services/tools/remote-log.js";
 import { serverManager } from "./services/servers/server-manager.js";
 import { appSettingsStore } from "./services/app-settings-store.js";
 import { authPrompts } from "./services/auth-prompts.js";
 import { transferManager } from "./services/transfer-manager.js";
+import { transferScheduler } from "./services/transfer-scheduler.js";
 import { unsavedDocuments, type DocumentsReview } from "./services/unsaved-documents.js";
 import { createWindowStateStorage, fitToWorkArea, trackWindowState, type Rect } from "./services/window-state.js";
 import { logger } from "./logger.js";
@@ -87,6 +89,7 @@ function start(): void {
     appSettingsStore.onPreferencesChanged((prefs) => setupApplicationMenu(prefs.shortcuts));
     registerDragDownloadProtocol();
     void transferManager.restore();
+    void transferScheduler.init().catch((error) => logger.error("main", "Couldn't restore scheduled transfers", error));
     try {
       await createMainWindow();
     } catch (error) {
@@ -490,6 +493,7 @@ async function askToQuit({ documents, edits }: UnsavedWork, again: boolean): Pro
 async function cleanUpForQuit(): Promise<void> {
   stopDockUpdates?.();
   authPrompts.cancelAll();
+  transferScheduler.stop();
   transferManager.pauseAll();
   // Now, in case closing connections runs into the timeout; again below for any that finished meanwhile.
   const savedTransfers = transferManager.flush().catch((error) => logger.error("main", "Couldn't save transfers", error));
@@ -497,6 +501,7 @@ async function cleanUpForQuit(): Promise<void> {
   terminalService.closeAll();
   scanService.cancelAll();
   homebrewService.cancelAll();
+  remoteLogService.cancelAll();
   await Promise.allSettled([
     serverManager.stopAll(),
     // Forwards first: remote ones need the SSH connection to cancel cleanly.

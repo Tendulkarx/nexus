@@ -129,6 +129,8 @@ export class TelnetSession implements TerminalCapableSession {
       protocol: profile.protocol,
       host: profile.host,
       username: profile.username,
+      port: profile.port || 23,
+      jumpHost: null,
       homeDir: "",
       supportsTerminal: true,
       kind: "terminal",

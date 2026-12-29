@@ -46,6 +46,7 @@ import {
   type SessionPanel,
 } from "./panel-layout";
 import { PortForwardPanel } from "./port-forwards/port-forward-panel";
+import { getSavedPanelLayout, setSavedPanelLayout } from "@renderer/lib/saved-workspaces";
 
 // The heavy views load on first use, so the shell paints before xterm, CodeMirror or noVNC are parsed.
 const DualPaneView = React.lazy(() => import("./files/dual-pane-view").then((m) => ({ default: m.DualPaneView })));
@@ -137,12 +138,17 @@ export const WorkspaceView = React.memo(function WorkspaceView({ sessionId, canP
   const { documents, openRequests } = useSessionDocuments(sessionId);
   const unsavedCount = documents.filter((d) => d.dirty).length;
   const [bodyRef, bodyWidth] = useWidth();
-  const [panels, setPanels] = React.useState(() =>
-    initialPanels(
-      session ?? { kind: "file", protocol: "sftp", supportsTerminal: false },
-      getPreferences().sessions.sshOpensOn,
-    ),
+  const [panels, setPanels] = React.useState(
+    () =>
+      getSavedPanelLayout(sessionId) ??
+      initialPanels(
+        session ?? { kind: "file", protocol: "sftp", supportsTerminal: false },
+        getPreferences().sessions.sshOpensOn,
+      ),
   );
+  React.useEffect(() => {
+    setSavedPanelLayout(sessionId, { ...panels, columns: [...panels.columns] });
+  }, [sessionId, panels]);
   const context: PanelContext = {
     hasFiles: session?.kind === "file",
     hasTerminal: session?.kind === "terminal" || (session?.kind === "file" && session.supportsTerminal),

@@ -27,6 +27,10 @@ import {
   type TransferRetryRequest,
   type TransferRetryResult,
   type TransferRevealRequest,
+  type TransferSchedule,
+  type TransferScheduleCreateRequest,
+  type TransferScheduleCancelRequest,
+  type TransferScheduleDismissRequest,
   type SyncCancelRequest,
   type AuthPromptEvent,
   type AuthRespondRequest,
@@ -44,6 +48,10 @@ import {
   type LocalNetwork,
   type FolderCompareRequest,
   type FolderCompareResult,
+  type FolderCompareDiffRequest,
+  type FolderCompareDiffResult,
+  type FolderCompareApplyRequest,
+  type FolderCompareApplyResult,
   type PortScanProgressEvent,
   type NetworkScanProgressEvent,
   type ScanDoneEvent,
@@ -51,6 +59,12 @@ import {
   type CronTarget,
   type CronTabResult,
   type CronWriteRequest,
+  type LogStartRequest,
+  type LogStartResult,
+  type LogPauseRequest,
+  type LogCancelRequest,
+  type LogDataEvent,
+  type LogDoneEvent,
   type BrewPackage,
   type BrewStartRequest,
   type BrewOutputEvent,
@@ -85,11 +99,14 @@ import {
   type RemoteReadFileRequest,
   type RemoteSearchRequest,
   type RemoteSearchResult,
+  type RemoteSearchCancelRequest,
   type LocalListRequest,
   type LocalMkdirRequest,
   type LocalRenameRequest,
   type LocalDeleteRequest,
   type LocalReadFileRequest,
+  type LocalWriteFileRequest,
+  type LocalWriteFileResult,
   type LocalRoots,
   type DirListing,
   type ReadFileResult,
@@ -153,6 +170,14 @@ import {
   type AiSuggestConfigInput,
   type AiSuggestRequest,
   type AiSuggestResult,
+  type SavedWorkspace,
+  type SavedWorkspaceDeleteRequest,
+  type SavedWorkspaceSaveRequest,
+  type SavedWorkspacesResult,
+  type SshKey,
+  type SshKeyGenerateRequest,
+  type SshKeyImportRequest,
+  type SshKeyUpdateRequest,
 } from "@shared/ipc-contract";
 
 function invoke<TResult>(channel: string, payload?: unknown): Promise<TResult> {
@@ -183,8 +208,7 @@ export const ipc = {
   // Cross-device connection sync (folder-based — see connection-sync-service.ts)
   connectionSync: {
     getStatus: () => invoke<ConnectionSyncStatus>(IPC.connectionSync.getStatus),
-    configure: (req: ConnectionSyncConfigureRequest) =>
-      invoke<ConnectionSyncStatus>(IPC.connectionSync.configure, req),
+    configure: (req: ConnectionSyncConfigureRequest) => invoke<ConnectionSyncStatus>(IPC.connectionSync.configure, req),
     disable: () => invoke<ConnectionSyncStatus>(IPC.connectionSync.disable),
     syncNow: () => invoke<ConnectionSyncStatus>(IPC.connectionSync.syncNow),
     onStatusChanged: (handler: (payload: ConnectionSyncStatus) => void) =>
@@ -210,6 +234,12 @@ export const ipc = {
     list: () => invoke<SessionInfo[]>(IPC.session.list),
   },
 
+  workspaces: {
+    list: () => invoke<SavedWorkspacesResult>(IPC.workspaces.list),
+    save: (req: SavedWorkspaceSaveRequest) => invoke<SavedWorkspace>(IPC.workspaces.save, req),
+    delete: (req: SavedWorkspaceDeleteRequest) => invoke<OkResult>(IPC.workspaces.delete, req),
+  },
+
   // Remote FS
   remote: {
     list: (req: RemoteListRequest) => invoke<DirListing>(IPC.remote.list, req),
@@ -218,6 +248,7 @@ export const ipc = {
     delete: (req: RemoteDeleteRequest) => invoke<OkResult>(IPC.remote.delete, req),
     readFile: (req: RemoteReadFileRequest) => invoke<ReadFileResult>(IPC.remote.readFile, req),
     search: (req: RemoteSearchRequest) => invoke<RemoteSearchResult>(IPC.remote.search, req),
+    cancelSearch: (req: RemoteSearchCancelRequest) => invoke<OkResult>(IPC.remote.cancelSearch, req),
   },
 
   // Local FS
@@ -228,6 +259,7 @@ export const ipc = {
     rename: (req: LocalRenameRequest) => invoke<OkResult>(IPC.local.rename, req),
     delete: (req: LocalDeleteRequest) => invoke<OkResult>(IPC.local.delete, req),
     readFile: (req: LocalReadFileRequest) => invoke<ReadFileResult>(IPC.local.readFile, req),
+    writeFile: (req: LocalWriteFileRequest) => invoke<LocalWriteFileResult>(IPC.local.writeFile, req),
   },
 
   // Remote edit round-trip
@@ -264,7 +296,8 @@ export const ipc = {
     onDone: (handler: (payload: TransferDoneEvent) => void) => on<TransferDoneEvent>(IPC.transfer.done, handler),
     onError: (handler: (payload: TransferErrorEvent) => void) => on<TransferErrorEvent>(IPC.transfer.error, handler),
     onQueued: (handler: (payload: TransferItem) => void) => on<TransferItem>(IPC.transfer.queued, handler),
-    onActive: (handler: (payload: TransferActiveEvent) => void) => on<TransferActiveEvent>(IPC.transfer.active, handler),
+    onActive: (handler: (payload: TransferActiveEvent) => void) =>
+      on<TransferActiveEvent>(IPC.transfer.active, handler),
     /** Which targets already exist on the destination side (for the Replace / Skip / Keep Both sheet). */
     checkConflicts: (req: TransferCheckConflictsRequest) =>
       invoke<TransferCheckConflictsResult>(IPC.transfer.checkConflicts, req),
@@ -277,6 +310,17 @@ export const ipc = {
     onUpdated: (handler: (payload: TransferItem) => void) => on<TransferItem>(IPC.transfer.updated, handler),
     onRemoved: (handler: (payload: TransferRemovedEvent) => void) =>
       on<TransferRemovedEvent>(IPC.transfer.removed, handler),
+  },
+
+  transferSchedule: {
+    list: () => invoke<TransferSchedule[]>(IPC.transferSchedule.list),
+    create: (req: TransferScheduleCreateRequest) => invoke<TransferSchedule>(IPC.transferSchedule.create, req),
+    cancel: (req: TransferScheduleCancelRequest) => invoke<OkResult>(IPC.transferSchedule.cancel, req),
+    dismiss: (req: TransferScheduleDismissRequest) => invoke<OkResult>(IPC.transferSchedule.dismiss, req),
+    onUpdated: (handler: (payload: TransferSchedule) => void) =>
+      on<TransferSchedule>(IPC.transferSchedule.updated, handler),
+    onRemoved: (handler: (payload: { scheduleId: string }) => void) =>
+      on<{ scheduleId: string }>(IPC.transferSchedule.removed, handler),
   },
 
   // Directory sync
@@ -396,11 +440,18 @@ export const ipc = {
 
   // Tools tab: scans run in the background and report through the on* events
   tools: {
+    sshKeysList: () => invoke<SshKey[]>(IPC.tools.sshKeysList),
+    sshKeysGenerate: (req: SshKeyGenerateRequest) => invoke<SshKey>(IPC.tools.sshKeysGenerate, req),
+    sshKeysImport: (req: SshKeyImportRequest) => invoke<SshKey>(IPC.tools.sshKeysImport, req),
+    sshKeysUpdate: (req: SshKeyUpdateRequest) => invoke<SshKey>(IPC.tools.sshKeysUpdate, req),
+    sshKeysDelete: (req: { id: string }) => invoke<OkResult>(IPC.tools.sshKeysDelete, req),
     startPortScan: (req: PortScanStartRequest) => invoke<ScanStartResult>(IPC.tools.portScanStart, req),
     startNetworkScan: (req: NetworkScanStartRequest) => invoke<ScanStartResult>(IPC.tools.networkScanStart, req),
     cancelScan: (req: ScanCancelRequest) => invoke<OkResult>(IPC.tools.cancelScan, req),
     localNetworks: () => invoke<LocalNetwork[]>(IPC.tools.localNetworks),
     compareFolders: (req: FolderCompareRequest) => invoke<FolderCompareResult>(IPC.tools.folderCompare, req),
+    diffFolderFile: (req: FolderCompareDiffRequest) => invoke<FolderCompareDiffResult>(IPC.tools.folderCompareDiff, req),
+    applyFolderCompare: (req: FolderCompareApplyRequest) => invoke<FolderCompareApplyResult>(IPC.tools.folderCompareApply, req),
     onPortScanProgress: (handler: (payload: PortScanProgressEvent) => void) =>
       on<PortScanProgressEvent>(IPC.tools.portScanProgress, handler),
     onNetworkScanProgress: (handler: (payload: NetworkScanProgressEvent) => void) =>
@@ -408,6 +459,11 @@ export const ipc = {
     onScanDone: (handler: (payload: ScanDoneEvent) => void) => on<ScanDoneEvent>(IPC.tools.scanDone, handler),
     cronRead: (req: { target: CronTarget }) => invoke<CronTabResult>(IPC.tools.cronRead, req),
     cronWrite: (req: CronWriteRequest) => invoke<CronTabResult>(IPC.tools.cronWrite, req),
+    logStart: (req: LogStartRequest) => invoke<LogStartResult>(IPC.tools.logStart, req),
+    logPause: (req: LogPauseRequest) => invoke<OkResult>(IPC.tools.logPause, req),
+    logCancel: (req: LogCancelRequest) => invoke<OkResult>(IPC.tools.logCancel, req),
+    onLogData: (handler: (payload: LogDataEvent) => void) => on<LogDataEvent>(IPC.tools.logData, handler),
+    onLogDone: (handler: (payload: LogDoneEvent) => void) => on<LogDoneEvent>(IPC.tools.logDone, handler),
     brewStatus: () => invoke<BrewStatus>(IPC.tools.brewStatus),
     brewInstalled: () => invoke<BrewPackage[]>(IPC.tools.brewInstalled),
     brewSearch: (req: { query: string }) => invoke<BrewPackage[]>(IPC.tools.brewSearch, req),

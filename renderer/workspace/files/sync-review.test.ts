@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest";
 
 import type { SyncExecuteResult, SyncPlanEntry, SyncResolution } from "@shared/ipc-contract";
-import { countPlan, describeSide, leftoverRows, resultHeadline, reviewedEntries } from "./sync-review";
+import {
+  countDestructive,
+  countPlan,
+  describeSide,
+  leftoverRows,
+  resultHeadline,
+  reviewedEntries,
+  selectedEntries,
+} from "./sync-review";
 
 const stamp = { size: 1, mtime: 1000, isDir: false };
 const entry = (relPath: string, action: SyncPlanEntry["action"]): SyncPlanEntry => ({
@@ -20,6 +28,10 @@ const choices = new Map<string, SyncResolution>([
 ]);
 
 describe("reviewing a plan", () => {
+  it("returns only entries the user selected", () => {
+    expect(selectedEntries(plan, new Set(["a", "d"])).map((entry) => entry.relPath)).toEqual(["a", "d"]);
+  });
+
   it("gives each conflict its own choice and skips those without one", () => {
     expect(reviewedEntries(plan, choices).map((e) => e.resolution)).toEqual(["local", "remote", "skip", undefined]);
   });
@@ -28,6 +40,19 @@ describe("reviewing a plan", () => {
     expect(countPlan(plan, choices)).toEqual({ actions: 3, skipped: 1 });
     expect(countPlan(plan, new Map())).toEqual({ actions: 1, skipped: 3 });
     expect(countPlan(plan, new Map([["a", "skip"]]))).toEqual({ actions: 1, skipped: 3 });
+  });
+
+  it("requires confirmation for selected deletes and replacements, but not skipped conflicts or new files", () => {
+    const entries = [
+      entry("remove-local", "delete-local"),
+      entry("remove-remote", "delete-remote"),
+      { ...entry("replace", "upload"), remote: stamp },
+      entry("new", "upload"),
+      entry("unresolved", "conflict"),
+    ];
+    expect(countDestructive(entries, new Map())).toBe(3);
+    expect(countDestructive(selectedEntries(entries, new Set(["new", "unresolved"])), new Map())).toBe(0);
+    expect(countDestructive(entries, new Map([["unresolved", "remote"]]))).toBe(4);
   });
 
   it("says when a side has no date", () => {

@@ -92,6 +92,8 @@ export class DisplaySession {
       protocol: profile.protocol,
       host: profile.host,
       username: profile.username,
+      port: profile.port || 3389,
+      jumpHost: null,
       homeDir: "",
       supportsTerminal: false,
       kind: "display",

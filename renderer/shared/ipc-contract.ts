@@ -307,6 +307,8 @@ export interface SessionInfo {
   /** File sessions: the server's port and "host:port" of the SSH jump host, so a retry can tell it's the same server. */
   port?: number;
   jumpHost?: string | null;
+  /** Account used on the SSH jump host, when the session records it. */
+  jumpHostUsername?: string | null;
   /** Empty string for display (rdp) and terminal (mosh) sessions — neither has a filesystem. */
   homeDir: string;
   /** true when this protocol supports an interactive shell (sftp/ssh/mosh). */
@@ -339,6 +341,61 @@ export interface X11Status {
 
 export interface SessionDisconnectRequest {
   sessionId: string;
+}
+
+// ── Saved workspaces ─────────────────────────────────────────────────────────
+
+/** Live-only panel layout saved alongside an open session. Paths and credentials are never stored here. */
+export interface SavedPanelLayout {
+  columns: ("local" | "files" | "editor")[];
+  terminal: "unopened" | "open" | "collapsed";
+  filesSeen: boolean;
+}
+
+export interface SavedTerminalLayout {
+  panes: string[];
+  direction: "horizontal" | "vertical";
+  active: string;
+}
+
+export interface SavedTerminalTab {
+  id: string;
+  label: string;
+  layout: SavedTerminalLayout;
+}
+
+export interface SavedWorkspaceEntry {
+  id: string;
+  name: string;
+  profileId: string | null;
+  local: boolean;
+  panel: SavedPanelLayout | null;
+  terminalTabs: SavedTerminalTab[] | null;
+  activeTerminalTabId: string | null;
+}
+
+export interface SavedWorkspace {
+  id: string;
+  name: string;
+  entries: SavedWorkspaceEntry[];
+  activeEntryId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SavedWorkspacesResult {
+  workspaces: SavedWorkspace[];
+}
+
+export interface SavedWorkspaceSaveRequest {
+  id?: string;
+  name: string;
+  entries: SavedWorkspaceEntry[];
+  activeEntryId: string | null;
+}
+
+export interface SavedWorkspaceDeleteRequest {
+  id: string;
 }
 
 // ── Remote Desktop (rdp — invoke + events) ──────────────────────────────
@@ -479,6 +536,10 @@ export interface ReadFileResult {
   truncated: boolean;
   /** true when the content looks binary (not shown as text) */
   isBinary: boolean;
+  /** Local/remote metadata captured with the preview, used to guard a later write. */
+  stamp?: TransferFileStamp | null;
+  /** Content version of a complete preview, for guarded edits. */
+  version?: string;
 }
 
 // ── Local FS (invoke) ────────────────────────────────────────────────────────
@@ -506,6 +567,15 @@ export interface LocalDeleteRequest {
 export interface LocalReadFileRequest {
   path: string;
 }
+
+export interface LocalWriteFileRequest {
+  path: string;
+  content: string;
+  expectedVersion: string;
+}
+export type LocalWriteFileResult =
+  | { status: "saved"; stamp: TransferFileStamp; version: string }
+  | { status: "conflict"; reason: "changed" | "missing" | "unverified"; currentVersion: string | null };
 
 // ── Remote edit round-trip (invoke + events) ────────────────────────────────
 
@@ -561,9 +631,7 @@ export interface EditQuickSaveRequest {
   expectedVersion: string;
   overwriteUnverified?: boolean;
 }
-export type EditQuickSaveResult =
-  | { status: "saved"; version: string }
-  | { status: "conflict"; conflict: EditConflict };
+export type EditQuickSaveResult = { status: "saved"; version: string } | { status: "conflict"; conflict: EditConflict };
 
 // edit:unsavedCount { count } → OkResult
 //   How many of this window's editor documents have unsaved changes, for the quit warning. Also sent once
@@ -599,17 +667,30 @@ export interface SearchMatch {
   snippet: string;
 }
 
-// remote:search { sessionId, path, query, maxResults? } → RemoteSearchResult
+export interface NameSearchMatch {
+  /** Absolute remote path of the matching file or directory. */
+  path: string;
+  isDir: boolean;
+}
+
+// remote:search { sessionId, path, query, kind?, maxResults?, searchId? } → RemoteSearchResult
 export interface RemoteSearchRequest {
   sessionId: string;
   path: string;
   query: string;
+  kind?: "names" | "contents";
   maxResults?: number;
+  searchId?: string;
 }
 export interface RemoteSearchResult {
   matches: SearchMatch[];
+  nameMatches?: NameSearchMatch[];
   /** true when more matches existed than `matches` — narrow the query for a complete picture. */
   truncated: boolean;
+}
+export interface RemoteSearchCancelRequest {
+  sessionId: string;
+  searchId: string;
 }
 
 // ── Remote places: bookmarks + recent locations (invoke) ───────────────────
@@ -740,9 +821,10 @@ export interface TransferRetryConflict {
 //   Everything main still knows about: queued, running, paused, failed and cancelled transfers of every session,
 //   including those restored (as "paused") from the last run. Finished ones aren't kept.
 // transfer:retry   { transferIds, sessionId, resolution? } → TransferRetryResult
-//   Queues failed, paused, cancelled or conflicting transfers again on an open session to the same server. They start
-//   from the beginning. Source and destination are checked against what they were first; a difference stops the
-//   transfer as "conflict". `resolution` answers the conflict last reported, and covers only that state of the files.
+//   Queues failed, paused, cancelled or conflicting transfers again on an open session to the same server. Verified
+//   partials resume by byte offset; otherwise copying starts in a fresh staging file. Source and destination are
+//   checked against what they were first; a difference stops the transfer as "conflict". `resolution` answers the
+//   conflict last reported, and covers only that state of the files.
 // transfer:dismiss { transferIds }                        → OkResult
 //   Forgets transfers that aren't queued or running.
 // transfer:reveal  { localPath }                          → OkResult
@@ -761,6 +843,45 @@ export interface TransferDismissRequest {
 }
 export interface TransferRevealRequest {
   localPath: string;
+}
+
+export type TransferScheduleStatus = "scheduled" | "running" | "done" | "missed" | "failed" | "conflict" | "canceled";
+
+/** A one-time transfer. Stores a profile id and paths, never credentials. */
+export interface TransferSchedule {
+  id: string;
+  profileId: string;
+  direction: TransferDirection;
+  localPath: string;
+  remotePath: string;
+  /** Address/account/route snapshot used to refuse running after a saved profile is redirected. */
+  origin: TransferOrigin;
+  /** Jump-host account, kept separately because session origins record only the address and port. */
+  jumpUsername?: string | null;
+  /** Epoch milliseconds; interpreted in the local machine's time zone only when entered in the UI. */
+  runAt: number;
+  createdAt: number;
+  status: TransferScheduleStatus;
+  /** Upload source as it looked when scheduled. Downloads capture their remote source when the run begins. */
+  expectedSource?: TransferFileStamp;
+  transferId?: string;
+  message?: string;
+}
+
+export interface TransferScheduleCreateRequest {
+  profileId: string;
+  direction: TransferDirection;
+  localPath: string;
+  remotePath: string;
+  runAt: number;
+}
+
+export interface TransferScheduleCancelRequest {
+  scheduleId: string;
+}
+
+export interface TransferScheduleDismissRequest {
+  scheduleIds: string[];
 }
 
 // event↓ transfer:progress { transferId, transferred, total, bytesPerSec }
@@ -1211,6 +1332,8 @@ export interface TerminalAckEvent {
 // tools:scan:cancel        { scanId }              → OkResult
 // tools:localNetworks                              → LocalNetwork[]
 // tools:folderCompare      FolderCompareRequest    → FolderCompareResult
+// tools:folderCompareDiff  FolderCompareDiffRequest → FolderCompareDiffResult
+// tools:folderCompareApply FolderCompareApplyRequest → FolderCompareApplyResult
 // events: tools:portScan:progress (PortScanProgressEvent),
 //         tools:networkScan:progress (NetworkScanProgressEvent),
 //         tools:scan:done (ScanDoneEvent) — exactly one per scan, including after cancel.
@@ -1311,6 +1434,40 @@ export interface FolderCompareResult {
   truncated: boolean;
 }
 
+export type FolderCompareCopyDirection = "left-to-right" | "right-to-left";
+
+export interface FolderCompareDiffRequest {
+  leftRoot: string;
+  rightRoot: string;
+  relPath: string;
+}
+
+export interface FolderCompareDiffResult {
+  left: ReadFileResult;
+  right: ReadFileResult;
+}
+
+export interface FolderCompareApplyRequest {
+  leftRoot: string;
+  rightRoot: string;
+  relPath: string;
+  direction: FolderCompareCopyDirection;
+  expectedSource: TransferFileStamp | null;
+  expectedDestination: TransferFileStamp | null;
+  expectedSourceVersion: string;
+  expectedDestinationVersion: string;
+}
+
+export type FolderCompareApplyResult =
+  | { status: "copied"; stamp: TransferFileStamp }
+  | {
+      status: "conflict";
+      reason: "source-changed" | "source-missing" | "destination-changed" | "destination-exists" | "unverified";
+      currentSource: TransferFileStamp | null;
+      currentDestination: TransferFileStamp | null;
+      currentDestinationVersion?: string;
+    };
+
 // ── Tools: Homebrew (invoke + events) ─────────────────────────────────────────
 
 // tools:brew:status                     → BrewStatus
@@ -1380,6 +1537,95 @@ export interface CronWriteRequest {
   target: CronTarget;
   text: string;
   expected: string;
+}
+
+// ── Tools: SSH key manager (invoke) ───────────────────────────────────────────
+
+// sshKeys:list                       → SshKey[]
+// sshKeys:generate SshKeyGenerateRequest → SshKey
+// sshKeys:import   SshKeyImportRequest   → SshKey
+// sshKeys:update   SshKeyUpdateRequest   → SshKey
+// sshKeys:delete   { id }                → OkResult
+//
+// Private key bytes and stored passphrases are never returned to the renderer;
+// generate/import requests carry the passphrase entered by the user.
+// privateKeyPath and publicKeyPath are local file locations only.
+export type SshKeyType = "ed25519" | "rsa";
+
+export interface SshKey {
+  id: string;
+  name: string;
+  type: SshKeyType;
+  bits: number | null;
+  comment: string;
+  fingerprint: string;
+  privateKeyPath: string;
+  publicKeyPath: string;
+  tags: string[];
+  hasPassphrase: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SshKeyGenerateRequest {
+  name: string;
+  type: SshKeyType;
+  bits?: number;
+  comment?: string;
+  passphrase?: string;
+  tags?: string[];
+}
+
+export interface SshKeyImportRequest {
+  sourcePath: string;
+  name: string;
+  passphrase?: string;
+  tags?: string[];
+}
+
+export interface SshKeyUpdateRequest {
+  id: string;
+  name?: string;
+  tags?: string[];
+}
+
+// ── Tools: Remote log (invoke/events) ─────────────────────────────────────
+
+// Follows a log on this Mac or on an open SSH/SFTP session. FTP, RDP, VNC,
+// Mosh, Telnet and serial sessions deliberately do not expose this operation.
+export type LogTarget = { kind: "local" } | { kind: "session"; sessionId: string };
+
+export interface LogStartRequest {
+  target: LogTarget;
+  path: string;
+  /** Chosen before invoking start, so early output and cancellation are attributable. */
+  followId: string;
+}
+
+export interface LogStartResult {
+  followId: string;
+  where: string;
+  path: string;
+}
+
+export interface LogCancelRequest {
+  followId: string;
+}
+
+export interface LogPauseRequest {
+  followId: string;
+  paused: boolean;
+}
+
+export interface LogDataEvent {
+  followId: string;
+  chunk: string;
+}
+
+export interface LogDoneEvent {
+  followId: string;
+  canceled: boolean;
+  error?: string;
 }
 
 // ── Session import (invoke) ─────────────────────────────────────────────────
@@ -1574,11 +1820,23 @@ export const IPC = {
     cancelScan: "tools:scan:cancel",
     localNetworks: "tools:localNetworks",
     folderCompare: "tools:folderCompare",
+    folderCompareDiff: "tools:folderCompareDiff",
+    folderCompareApply: "tools:folderCompareApply",
+    sshKeysList: "sshKeys:list",
+    sshKeysGenerate: "sshKeys:generate",
+    sshKeysImport: "sshKeys:import",
+    sshKeysUpdate: "sshKeys:update",
+    sshKeysDelete: "sshKeys:delete",
     portScanProgress: "tools:portScan:progress",
     networkScanProgress: "tools:networkScan:progress",
     scanDone: "tools:scan:done",
     cronRead: "tools:cron:read",
     cronWrite: "tools:cron:write",
+    logStart: "tools:log:start",
+    logPause: "tools:log:pause",
+    logCancel: "tools:log:cancel",
+    logData: "tools:log:data",
+    logDone: "tools:log:done",
     brewStatus: "tools:brew:status",
     brewInstalled: "tools:brew:installed",
     brewSearch: "tools:brew:search",
@@ -1601,6 +1859,11 @@ export const IPC = {
     disconnect: "session:disconnect",
     list: "session:list",
   },
+  workspaces: {
+    list: "workspaces:list",
+    save: "workspaces:save",
+    delete: "workspaces:delete",
+  },
   remote: {
     list: "remote:list",
     mkdir: "remote:mkdir",
@@ -1608,6 +1871,7 @@ export const IPC = {
     delete: "remote:delete",
     readFile: "remote:readFile",
     search: "remote:search",
+    cancelSearch: "remote:cancelSearch",
   },
   local: {
     list: "local:list",
@@ -1616,6 +1880,7 @@ export const IPC = {
     rename: "local:rename",
     delete: "local:delete",
     readFile: "local:readFile",
+    writeFile: "local:writeFile",
   },
   edit: {
     open: "edit:open",
@@ -1652,6 +1917,14 @@ export const IPC = {
     reveal: "transfer:reveal",
     updated: "transfer:updated",
     removed: "transfer:removed",
+  },
+  transferSchedule: {
+    list: "transferSchedule:list",
+    create: "transferSchedule:create",
+    cancel: "transferSchedule:cancel",
+    dismiss: "transferSchedule:dismiss",
+    updated: "transferSchedule:updated",
+    removed: "transferSchedule:removed",
   },
   sync: {
     plan: "sync:plan",

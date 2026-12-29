@@ -23,6 +23,7 @@ import { registerTerminalHandlers } from "./terminal.js";
 import { registerToolHandlers } from "./tools.js";
 import { registerTransferHandlers } from "./transfers.js";
 import { registerVncHandlers } from "./vnc.js";
+import { registerWorkspaceHandlers } from "./workspaces.js";
 import { asRecord, reqString } from "./validate.js";
 import { getSettingsWindow, openSettingsWindow } from "../windows/settings-window.js";
 import { openSessionWindow } from "../windows/session-window.js";
@@ -77,6 +78,7 @@ export function registerHandlers(): void {
   registerToolHandlers();
   registerServerHandlers();
   registerVncHandlers();
+  registerWorkspaceHandlers();
 
   logger.info("handlers", "✓ IPC handlers registered");
 }

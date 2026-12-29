@@ -13,6 +13,7 @@ import {
   type BeforeSave,
   type ProgressCallback,
   type RemoteReader,
+  type TransferResumeContext,
 } from "./base-session.js";
 import { sftpDownload, sftpStat, sftpUpload, type SftpChannel, type TransferChannels } from "./sftp-transfer.js";
 import { configureAuth, NO_SIGN_IN, type SignIn } from "./ssh-auth.js";
@@ -64,7 +65,9 @@ export class SshSession extends BaseSession {
     const display = await findLocalDisplay();
     const target = display ? parseDisplay(display) : null;
     if (!display || !target) {
-      logger.warn("ssh", "X11 forwarding requested but no local X server (XQuartz) was found", { host: this.info.host });
+      logger.warn("ssh", "X11 forwarding requested but no local X server (XQuartz) was found", {
+        host: this.info.host,
+      });
       return;
     }
     this.x11 = attachX11Forwarding(this.sftp.client, target, await cookieFor(display), (message) =>
@@ -164,7 +167,9 @@ export class SshSession extends BaseSession {
       const reason = err instanceof Error ? err.message : String(err);
       if (profile.protocol !== "ssh") {
         abandon();
-        throw new Error(`${host} signed you in but doesn't offer SFTP (${reason}). Use an SSH connection for its terminal.`);
+        throw new Error(
+          `${host} signed you in but doesn't offer SFTP (${reason}). Use an SSH connection for its terminal.`,
+        );
       }
       hasFiles = false;
       logger.warn("ssh", "SFTP subsystem unavailable; opening terminal only", { host, reason });
@@ -186,6 +191,7 @@ export class SshSession extends BaseSession {
       username: profile.username,
       port: profile.port || 22,
       jumpHost: profile.jumpHost ? `${profile.jumpHost.host}:${profile.jumpHost.port || 22}` : null,
+      jumpHostUsername: profile.jumpHost?.username ?? null,
       homeDir: homeDir || ".",
       supportsTerminal: true,
       kind: hasFiles ? "file" : "terminal",
@@ -271,8 +277,9 @@ export class SshSession extends BaseSession {
     onProgress: ProgressCallback,
     signal: AbortSignal,
     beforeReplace?: BeforeReplace,
+    resume?: TransferResumeContext,
   ): Promise<void> {
-    await sftpUpload(this.transferChannels, localPath, remotePath, onProgress, signal, beforeReplace);
+    await sftpUpload(this.transferChannels, localPath, remotePath, onProgress, signal, beforeReplace, resume);
   }
 
   async download(
@@ -281,8 +288,9 @@ export class SshSession extends BaseSession {
     onProgress: ProgressCallback,
     signal: AbortSignal,
     beforeReplace?: BeforeReplace,
+    resume?: TransferResumeContext,
   ): Promise<void> {
-    await sftpDownload(this.transferChannels, remotePath, localPath, onProgress, signal, beforeReplace);
+    await sftpDownload(this.transferChannels, remotePath, localPath, onProgress, signal, beforeReplace, resume);
   }
 
   async readFile(remotePath: string, maxBytes: number): Promise<Buffer> {
@@ -322,19 +330,37 @@ export class SshSession extends BaseSession {
     timeoutMs = 20_000,
     /** Written to the command's stdin, which is then closed (e.g. `crontab -`). */
     input?: string,
+    signal?: AbortSignal,
   ): Promise<{ stdout: string; stderr: string; code: number | null }> {
     return new Promise((resolve, reject) => {
+      let settled = false;
       this.sftp.client.exec(command, (err, stream) => {
         if (err) {
           reject(err);
+          return;
+        }
+        if (signal?.aborted) {
+          stream.destroy();
+          reject(new DOMException("Search cancelled", "AbortError"));
           return;
         }
         let stdout = "";
         let stderr = "";
         const timer = setTimeout(() => {
           stream.destroy();
-          reject(new Error("Command timed out"));
+          if (!settled) {
+            settled = true;
+            reject(new Error("Command timed out"));
+          }
         }, timeoutMs);
+        const cancel = () => {
+          stream.destroy();
+          if (!settled) {
+            settled = true;
+            reject(new DOMException("Search cancelled", "AbortError"));
+          }
+        };
+        signal?.addEventListener("abort", cancel, { once: true });
         stream.on("data", (chunk: Buffer) => {
           stdout += chunk.toString("utf-8");
         });
@@ -343,13 +369,31 @@ export class SshSession extends BaseSession {
         });
         stream.on("error", (streamErr: Error) => {
           clearTimeout(timer);
-          reject(streamErr);
+          signal?.removeEventListener("abort", cancel);
+          if (!settled) {
+            settled = true;
+            reject(streamErr);
+          }
         });
         stream.on("close", (code: number | null) => {
           clearTimeout(timer);
-          resolve({ stdout, stderr, code });
+          signal?.removeEventListener("abort", cancel);
+          if (!settled) {
+            settled = true;
+            resolve({ stdout, stderr, code });
+          }
         });
         if (input !== undefined) stream.end(input);
+      });
+    });
+  }
+
+  /** Opens a command channel for streaming output (log followers, etc.). */
+  execStream(command: string): Promise<ClientChannel> {
+    return new Promise((resolve, reject) => {
+      this.sftp.client.exec(command, (err, stream) => {
+        if (err) reject(err);
+        else resolve(stream);
       });
     });
   }
@@ -399,11 +443,7 @@ export class SshSession extends BaseSession {
 
   /** Subscribes to inbound connections on a remote forward opened via forwardIn(). Returns an unsubscribe function. */
   onTcpConnection(
-    handler: (
-      details: TcpConnectionDetails,
-      accept: AcceptConnection<ClientChannel>,
-      reject: RejectConnection,
-    ) => void,
+    handler: (details: TcpConnectionDetails, accept: AcceptConnection<ClientChannel>, reject: RejectConnection) => void,
   ): () => void {
     this.sftp.client.on("tcp connection", handler);
     return () => this.sftp.client.removeListener("tcp connection", handler);

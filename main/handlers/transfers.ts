@@ -13,6 +13,7 @@ import { folderTransferService } from "../services/folder-transfer.js";
 import { sessionManager } from "../services/session-manager.js";
 import { checkTransferConflicts } from "../services/transfer-conflicts.js";
 import { transferManager } from "../services/transfer-manager.js";
+import { transferScheduler } from "../services/transfer-scheduler.js";
 
 import { IPC } from "../../renderer/shared/ipc-contract.js";
 import type {
@@ -21,6 +22,7 @@ import type {
   TransferFileStamp,
   TransferFolderRequest,
   TransferRetryRequest,
+  TransferScheduleCreateRequest,
 } from "@shared/ipc-contract";
 
 /** Upper bound on items per conflict check, so one IPC call can't fan out unboundedly. */
@@ -60,6 +62,20 @@ export function parseExpectedDestination(value: unknown, context: string): Trans
     size: reqNumber(obj, "size", context),
     mtime: reqNumber(obj, "mtime", context),
     isDir: reqBool(obj, "isDir", context),
+  };
+}
+
+export function parseTransferScheduleCreateRequest(payload: unknown): TransferScheduleCreateRequest {
+  const context = "transferSchedule:create";
+  const obj = asRecord(payload, context);
+  const direction = reqString(obj, "direction", context);
+  if (direction !== "upload" && direction !== "download") throw new Error(`${context}: invalid direction`);
+  return {
+    profileId: reqString(obj, "profileId", context),
+    direction,
+    localPath: reqString(obj, "localPath", context),
+    remotePath: reqString(obj, "remotePath", context),
+    runAt: reqNumber(obj, "runAt", context),
   };
 }
 
@@ -151,4 +167,27 @@ export function registerTransferHandlers(): void {
   ipcMain.handle(IPC.transfer.downloadFolder, async (_e, payload: unknown) =>
     folderTransferService.download(parseFolderRequest(payload, "transfer:downloadFolder")),
   );
+
+  ipcMain.handle(IPC.transferSchedule.list, async () => transferScheduler.list());
+
+  ipcMain.handle(IPC.transferSchedule.create, async (_e, payload: unknown) =>
+    transferScheduler.create(parseTransferScheduleCreateRequest(payload)),
+  );
+
+  ipcMain.handle(IPC.transferSchedule.cancel, async (_e, payload: unknown) => {
+    const obj = asRecord(payload, "transferSchedule:cancel");
+    await transferScheduler.cancel(reqString(obj, "scheduleId", "transferSchedule:cancel"));
+    return { ok: true as const };
+  });
+
+  ipcMain.handle(IPC.transferSchedule.dismiss, async (_e, payload: unknown) => {
+    const obj = asRecord(payload, "transferSchedule:dismiss");
+    const ids = obj.scheduleIds;
+    if (!Array.isArray(ids) || !ids.every((id): id is string => typeof id === "string")) {
+      throw new Error('transferSchedule:dismiss: missing required array "scheduleIds"');
+    }
+    if (ids.length > 1_000) throw new Error("transferSchedule:dismiss: too many schedules");
+    await transferScheduler.dismiss(ids);
+    return { ok: true as const };
+  });
 }

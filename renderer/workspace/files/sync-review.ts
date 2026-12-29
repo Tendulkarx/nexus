@@ -12,6 +12,11 @@ import { formatBytes, formatFullDate } from "./file-format";
 /** Conflict choices by relPath. One that isn't here is skipped: nothing is overwritten by default. */
 export type SyncChoices = ReadonlyMap<string, SyncResolution>;
 
+/** Entries the user selected from the preview. Conflicts with no choice remain skipped. */
+export function selectedEntries(entries: readonly SyncPlanEntry[], selected: ReadonlySet<string>): SyncPlanEntry[] {
+  return entries.filter((entry) => selected.has(entry.relPath));
+}
+
 export function choiceFor(choices: SyncChoices, relPath: string): SyncResolution {
   return choices.get(relPath) ?? "skip";
 }
@@ -33,6 +38,19 @@ export interface PlanCounts {
 export function countPlan(entries: readonly SyncPlanEntry[], choices: SyncChoices): PlanCounts {
   const skipped = entries.filter((e) => e.action === "conflict" && choiceFor(choices, e.relPath) === "skip").length;
   return { actions: entries.length - skipped, skipped };
+}
+
+/** Replacements and deletions require a separate confirmation after preview. */
+export function countDestructive(entries: readonly SyncPlanEntry[], choices: SyncChoices): number {
+  return entries.filter((entry) => {
+    if (entry.action === "upload") return entry.remote !== null;
+    if (entry.action === "download") return entry.local !== null;
+    if (entry.action === "conflict") {
+      const resolution = choiceFor(choices, entry.relPath);
+      return resolution === "local" ? entry.remote !== null : resolution === "remote" && entry.local !== null;
+    }
+    return entry.action === "delete-local" || entry.action === "delete-remote";
+  }).length;
 }
 
 /** Why a mirroring download from an FTP server deletes nothing here. */

@@ -1,11 +1,14 @@
 import * as fs from "fs/promises";
+import { writeFileSync } from "fs";
+import { createHash } from "crypto";
 import * as os from "os";
 import * as path from "path";
-import { Writable } from "stream";
+import { Readable, Writable } from "stream";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TransferCanceledError } from "./base-session.js";
+import { localResumePartPath, remoteResumePartPath } from "./transfer-resume.js";
 import {
   PART_SUFFIX,
   replaceRemote,
@@ -18,6 +21,7 @@ import {
 } from "./sftp-transfer.js";
 
 type Cb = (err?: Error | null, result?: unknown) => void;
+const testResumeToken = ["00000000", "0000", "4000", "8000", "000000000000"].join("-");
 
 function noSuchFile(): Error {
   return Object.assign(new Error("No such file"), { code: 2 });
@@ -157,6 +161,56 @@ afterEach(async () => {
 });
 
 describe("sftpDownload", () => {
+  it("reports a mismatched local partial without deleting it or changing its token", async () => {
+    const ch = new FakeChannel();
+    const data = Buffer.from("0123456789");
+    ch.files.set("/r/a.txt", { data, mode: 0o644 });
+    ch.createReadStream.mockImplementation(() => Readable.from([data]));
+    const dest = path.join(dir, "a.txt");
+    const token = testResumeToken;
+    const part = localResumePartPath(dest, token);
+    await fs.writeFile(part, "other file");
+    const resume = {
+      transferId: "test",
+      fingerprint: createHash("sha256").update(data).digest("hex"),
+      token,
+      stagedPath: part,
+      sourceStamp: null,
+      destinationStamp: null,
+      save: vi.fn(),
+    };
+    await expect(
+      sftpDownload(channelsFor(ch), "/r/a.txt", dest, () => {}, new AbortController().signal, undefined, resume),
+    ).rejects.toThrow(part);
+    expect(await fs.readFile(part, "utf8")).toBe("other file");
+    expect(resume.save).not.toHaveBeenCalled();
+  });
+
+  it("does not truncate a file that appears at a new resumable staging path", async () => {
+    const ch = new FakeChannel();
+    ch.files.set("/r/a.txt", { data: Buffer.from("0123456789"), mode: 0o644 });
+    const dest = path.join(dir, "a.txt");
+    let part = "";
+    let reads = 0;
+    ch.createReadStream.mockImplementation(() => {
+      if (++reads === 2) writeFileSync(part, "do not overwrite");
+      return Readable.from([Buffer.from("0123456789")]);
+    });
+    const resume = {
+      transferId: "test",
+      sourceStamp: null,
+      destinationStamp: null,
+      save: async (_fingerprint: string, token: string) => {
+        part = localResumePartPath(dest, token);
+      },
+    };
+    await expect(
+      sftpDownload(channelsFor(ch), "/r/a.txt", dest, () => {}, new AbortController().signal, undefined, resume),
+    ).rejects.toMatchObject({ code: "EEXIST" });
+    expect(await fs.readFile(part, "utf8")).toBe("do not overwrite");
+    await expect(fs.stat(dest)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it("writes to <dest>.nexus-part and renames into place on success, closing its channel", async () => {
     const ch = new FakeChannel();
     ch.files.set("/r/a.txt", { data: Buffer.from("hello world"), mode: 0o644 });
@@ -224,6 +278,76 @@ describe("sftpDownload", () => {
 });
 
 describe("sftpUpload", () => {
+  it("does not guess where a legacy upload staged a partial through a symlink", async () => {
+    const ch = new FakeChannel();
+    const data = Buffer.from("source content");
+    const src = path.join(dir, "source");
+    await fs.writeFile(src, data);
+    ch.links.set("/srv/link", "/new/target");
+    const resume = {
+      transferId: "legacy",
+      fingerprint: createHash("sha256").update(data).digest("hex"),
+      token: testResumeToken,
+      sourceStamp: null,
+      destinationStamp: null,
+      save: vi.fn(),
+    };
+    await expect(
+      sftpUpload(channelsFor(ch), src, "/srv/link", () => {}, new AbortController().signal, undefined, resume),
+    ).rejects.toThrow("original staging location was not recorded");
+    expect(ch.createWriteStream).not.toHaveBeenCalled();
+  });
+
+  it("reports the original staging path when a destination symlink changes", async () => {
+    const ch = new FakeChannel();
+    const data = Buffer.from("source content");
+    const src = path.join(dir, "source");
+    await fs.writeFile(src, data);
+    const token = testResumeToken;
+    const oldPart = remoteResumePartPath("/old/target", token);
+    ch.files.set(oldPart, { data: data.subarray(0, 3), mode: 0o644 });
+    ch.links.set("/srv/link", "/new/target");
+    const resume = {
+      transferId: "symlink-changed",
+      fingerprint: createHash("sha256").update(data).digest("hex"),
+      token,
+      stagedPath: oldPart,
+      sourceStamp: null,
+      destinationStamp: null,
+      save: vi.fn(),
+    };
+
+    await expect(
+      sftpUpload(channelsFor(ch), src, "/srv/link", () => {}, new AbortController().signal, undefined, resume),
+    ).rejects.toThrow(oldPart);
+    expect(ch.files.get(oldPart)?.data).toEqual(data.subarray(0, 3));
+    expect(ch.createWriteStream).not.toHaveBeenCalled();
+  });
+
+  it("reports a mismatched remote partial without deleting it or changing its token", async () => {
+    const ch = new FakeChannel();
+    const data = Buffer.from("0123456789");
+    const source = path.join(dir, "source");
+    await fs.writeFile(source, data);
+    const token = testResumeToken;
+    const part = remoteResumePartPath("/r/a.txt", token);
+    ch.files.set(part, { data: Buffer.from("other file"), mode: 0o644 });
+    ch.createReadStream.mockImplementation((p: string) => Readable.from([ch.files.get(p)!.data]));
+    const resume = {
+      transferId: "test",
+      fingerprint: createHash("sha256").update(data).digest("hex"),
+      token,
+      sourceStamp: null,
+      destinationStamp: null,
+      save: vi.fn(),
+    };
+    await expect(
+      sftpUpload(channelsFor(ch), source, "/r/a.txt", () => {}, new AbortController().signal, undefined, resume),
+    ).rejects.toThrow(part);
+    expect(ch.files.get(part)?.data.toString()).toBe("other file");
+    expect(resume.save).not.toHaveBeenCalled();
+  });
+
   it("uploads to a hidden temp name, copies the old file's permissions, then posix-renames over the target", async () => {
     const ch = new FakeChannel();
     ch.files.set("/srv/run.sh", { data: Buffer.from("old"), mode: 0o755 });

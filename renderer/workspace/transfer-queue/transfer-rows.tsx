@@ -202,9 +202,12 @@ const TransferRow = React.memo(function TransferRow({
   const [showError, setShowError] = React.useState(false);
   const progress = transfer.total > 0 ? Math.min(1, transfer.transferred / transfer.total) : 0;
   const target = transfer.direction === "upload" ? transfer.remotePath : transfer.localPath;
+  const partialNeedsReview = transfer.error?.startsWith("Partial needs review (") ?? false;
   const error =
     (transfer.status === "error" || transfer.status === "paused") && transfer.error
-      ? friendlyFsError(transfer.error).title
+      ? partialNeedsReview
+        ? transfer.error
+        : friendlyFsError(transfer.error).title
       : null;
 
   return (
@@ -257,7 +260,11 @@ const TransferRow = React.memo(function TransferRow({
         <ConflictDetails item={transfer} conflict={transfer.conflict} />
       )}
 
-      {error && (
+      {error && partialNeedsReview ? (
+        <Text variant="small" color="tertiary" className="block whitespace-pre-wrap break-words select-text">
+          {error}
+        </Text>
+      ) : error ? (
         <button
           type="button"
           onClick={() => setShowError((v) => !v)}
@@ -274,7 +281,7 @@ const TransferRow = React.memo(function TransferRow({
             {showError && transfer.error !== error ? `${error}\n${transfer.error}` : error}
           </Text>
         </button>
-      )}
+      ) : null}
     </div>
   );
 });

@@ -15,6 +15,7 @@
  */
 import * as nodePath from "path";
 import * as path from "path/posix";
+import * as fsp from "fs/promises";
 
 import { logger } from "../logger.js";
 
@@ -22,6 +23,7 @@ import { activityLog } from "./activity-log.js";
 import { createLimiter, mapLimit } from "./concurrency.js";
 import { emitToRenderer } from "./ipc-emitter.js";
 import { localFsService } from "./local-fs.js";
+import { contentVersion } from "./remote-version.js";
 import { notify } from "./notification-service.js";
 import { isSafeEntryName, isSafeRelPath, resolveLocalInside, resolveRemoteInside } from "./path-containment.js";
 import { sessionManager } from "./session-manager.js";
@@ -127,7 +129,14 @@ export function computeSyncPlan(
       // Nothing on the other side to diff against.
       if (options.mode === "download") {
         if (options.deleteOrphans) {
-          plan.push({ relPath, action: "delete-local", size: local.size, detail: "only on local", canDiff: false, ...seen });
+          plan.push({
+            relPath,
+            action: "delete-local",
+            size: local.size,
+            detail: "only on local",
+            canDiff: false,
+            ...seen,
+          });
         }
       } else {
         plan.push({ relPath, action: "upload", size: local.size, detail: "only on local", canDiff: false, ...seen });
@@ -138,10 +147,24 @@ export function computeSyncPlan(
     if (!local && remote) {
       if (options.mode === "upload") {
         if (options.deleteOrphans) {
-          plan.push({ relPath, action: "delete-remote", size: remote.size, detail: "only on remote", canDiff: false, ...seen });
+          plan.push({
+            relPath,
+            action: "delete-remote",
+            size: remote.size,
+            detail: "only on remote",
+            canDiff: false,
+            ...seen,
+          });
         }
       } else {
-        plan.push({ relPath, action: "download", size: remote.size, detail: "only on remote", canDiff: false, ...seen });
+        plan.push({
+          relPath,
+          action: "download",
+          size: remote.size,
+          detail: "only on remote",
+          canDiff: false,
+          ...seen,
+        });
       }
       continue;
     }
@@ -199,8 +222,16 @@ export function computeSyncPlan(
 export const SYNC_POOL_SIZE = 3;
 /** Folders listed at once while walking either tree. */
 export const SYNC_WALK_CONCURRENCY = 8;
+/** Refuse absurdly large trees rather than flooding the preview or transfer queue. */
+export const MAX_SYNC_FILES = 50_000;
 
-const SYNC_ACTIONS = new Set<SyncPlanEntry["action"]>(["upload", "download", "delete-local", "delete-remote", "conflict"]);
+const SYNC_ACTIONS = new Set<SyncPlanEntry["action"]>([
+  "upload",
+  "download",
+  "delete-local",
+  "delete-remote",
+  "conflict",
+]);
 
 const SYNC_RESOLUTIONS = new Set<SyncResolution>(["local", "remote", "skip"]);
 
@@ -372,11 +403,39 @@ export class SyncManager {
     const session = sessionManager.get(request.sessionId);
     const localPath = resolveLocalInside(request.localRoot, request.relPath);
     const remotePath = resolveRemoteInside(request.remoteRoot, request.relPath);
-    const [localBuffer, remoteBuffer] = await Promise.all([
-      localFsService.readFile(localPath, PREVIEW_MAX_BYTES),
-      session.readFile(remotePath, PREVIEW_MAX_BYTES),
+    const [localResult, remoteResult] = await Promise.all([
+      (async () => {
+        const before = await stampLocal(localPath);
+        const buffer = await localFsService.readFile(localPath, PREVIEW_MAX_BYTES);
+        const after = await stampLocal(localPath);
+        if (before && after && (before.size !== after.size || before.mtime !== after.mtime)) {
+          throw new Error("The local file changed while the preview was being read. Preview it again.");
+        }
+        const preview = toTextPreview(buffer);
+        return { ...preview, stamp: after, ...(!preview.truncated && { version: contentVersion(buffer) }) };
+      })(),
+      (async () => {
+        let before: TransferFileStamp | null = null;
+        let after: TransferFileStamp | null = null;
+        try {
+          before = await session.stat(remotePath);
+        } catch {
+          /* unverified */
+        }
+        const buffer = await session.readFile(remotePath, PREVIEW_MAX_BYTES);
+        try {
+          after = await session.stat(remotePath);
+        } catch {
+          /* unverified */
+        }
+        if (before && after && (before.size !== after.size || before.mtime !== after.mtime)) {
+          throw new Error("The remote file changed while the preview was being read. Preview it again.");
+        }
+        const preview = toTextPreview(buffer);
+        return { ...preview, stamp: after, ...(!preview.truncated && { version: contentVersion(buffer) }) };
+      })(),
     ]);
-    return { local: toTextPreview(localBuffer), remote: toTextPreview(remoteBuffer) };
+    return { local: localResult, remote: remoteResult };
   }
 
   /** Stops scheduling more entries of a running sync:execute and cancels its in-flight transfers. */
@@ -605,6 +664,10 @@ export class SyncManager {
   private async walkLocal(root: string): Promise<SyncFileEntry[]> {
     const results: SyncFileEntry[] = [];
     const limit = createLimiter(SYNC_WALK_CONCURRENCY);
+    const realRoot = await fsp.realpath(root).catch(() => root);
+    const isInsideRoot = (candidate: string) =>
+      candidate === realRoot ||
+      candidate.startsWith(realRoot.endsWith(nodePath.sep) ? realRoot : realRoot + nodePath.sep);
     const visit = async (relBase: string): Promise<void> => {
       const listing = await limit(() => localFsService.list(relBase ? resolveLocalInside(root, relBase) : root));
       const subdirs: string[] = [];
@@ -614,7 +677,17 @@ export class SyncManager {
         // Don't recurse into symlinked directories — a self- or mutually-referential
         // symlink chain would otherwise recurse forever.
         if (entry.isDir && !entry.symlink) subdirs.push(relPath);
-        else if (!entry.isDir) results.push({ relPath, size: entry.size, mtime: entry.mtime, symlink: entry.symlink });
+        else if (!entry.isDir) {
+          if (entry.symlink) {
+            const real = await fsp.realpath(entry.path).catch(() => null);
+            if (!real || !isInsideRoot(real)) continue;
+          }
+          results.push({ relPath, size: entry.size, mtime: entry.mtime, symlink: entry.symlink });
+          if (results.length > MAX_SYNC_FILES)
+            throw new Error(
+              `This folder has more than ${MAX_SYNC_FILES.toLocaleString("en-GB")} files; sync it in parts`,
+            );
+        }
       }
       await Promise.all(subdirs.map(visit));
     };
@@ -638,7 +711,13 @@ export class SyncManager {
         }
         const relPath = relBase ? `${relBase}/${entry.name}` : entry.name;
         if (entry.isDir && !entry.symlink) subdirs.push(relPath);
-        else if (!entry.isDir) results.push({ relPath, size: entry.size, mtime: entry.mtime, symlink: entry.symlink });
+        else if (!entry.isDir) {
+          results.push({ relPath, size: entry.size, mtime: entry.mtime, symlink: entry.symlink });
+          if (results.length > MAX_SYNC_FILES)
+            throw new Error(
+              `This folder has more than ${MAX_SYNC_FILES.toLocaleString("en-GB")} files; sync it in parts`,
+            );
+        }
       }
       await Promise.all(subdirs.map(visit));
     };

@@ -3,10 +3,12 @@
  */
 import { ipcMain } from "electron";
 
-import { asRecord, optString, reqBool, reqString } from "./validate.js";
+import { asRecord, optString, reqAnyString, reqBool, reqString } from "./validate.js";
 import { localFsService } from "../services/local-fs.js";
 import { sessionManager } from "../services/session-manager.js";
 import { PREVIEW_MAX_BYTES, toTextPreview } from "../services/text-utils.js";
+import { stampLocal } from "../services/transfer-checks.js";
+import { contentVersion } from "../services/remote-version.js";
 
 import { IPC } from "../../renderer/shared/ipc-contract.js";
 
@@ -42,8 +44,15 @@ export function registerFilesystemHandlers(): void {
   ipcMain.handle(IPC.remote.readFile, async (_e, payload: unknown) => {
     const obj = asRecord(payload, "remote:readFile");
     const session = sessionManager.get(reqString(obj, "sessionId", "remote:readFile"));
-    const buffer = await session.readFile(reqString(obj, "path", "remote:readFile"), PREVIEW_MAX_BYTES);
-    return toTextPreview(buffer);
+    const remotePath = reqString(obj, "path", "remote:readFile");
+    const buffer = await session.readFile(remotePath, PREVIEW_MAX_BYTES);
+    let stamp = null;
+    try {
+      stamp = await session.stat(remotePath);
+    } catch {
+      stamp = null;
+    }
+    return { ...toTextPreview(buffer), stamp };
   });
 
   // ── Local ─────────────────────────────────────────────────────────────
@@ -74,7 +83,22 @@ export function registerFilesystemHandlers(): void {
 
   ipcMain.handle(IPC.local.readFile, async (_e, payload: unknown) => {
     const obj = asRecord(payload, "local:readFile");
-    const buffer = await localFsService.readFile(reqString(obj, "path", "local:readFile"), PREVIEW_MAX_BYTES);
-    return toTextPreview(buffer);
+    const filePath = reqString(obj, "path", "local:readFile");
+    const buffer = await localFsService.readFile(filePath, PREVIEW_MAX_BYTES);
+    const preview = toTextPreview(buffer);
+    return {
+      ...preview,
+      stamp: await stampLocal(filePath),
+      ...(!preview.truncated && { version: contentVersion(buffer) }),
+    };
+  });
+
+  ipcMain.handle(IPC.local.writeFile, async (_e, payload: unknown) => {
+    const obj = asRecord(payload, "local:writeFile");
+    return localFsService.writeTextFileVerified(
+      reqString(obj, "path", "local:writeFile"),
+      reqAnyString(obj, "content", "local:writeFile"),
+      reqString(obj, "expectedVersion", "local:writeFile"),
+    );
   });
 }

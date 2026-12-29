@@ -14,6 +14,7 @@
  * "All configured authentication methods failed".
  */
 import * as fsp from "fs/promises";
+import ssh2 from "ssh2";
 
 import { logger } from "../../logger.js";
 import { findAgentSocket } from "../agent-socket.js";
@@ -59,9 +60,14 @@ export interface AuthSubject {
 export interface AuthDeps {
   readFile: (path: string) => Promise<Buffer>;
   findAgent: () => Promise<string>;
+  managedKeyPassphrase?: (path: string) => Promise<string | null>;
 }
 
-const defaultDeps: AuthDeps = { readFile: (p) => fsp.readFile(p), findAgent: () => findAgentSocket() };
+const defaultDeps: AuthDeps = {
+  readFile: (p) => fsp.readFile(p),
+  findAgent: () => findAgentSocket(),
+  managedKeyPassphrase: async (p) => (await import("../ssh-key-manager.js")).managedKeyPassphrase(p),
+};
 
 /** The outcome of setting up sign-in; `secret` tracks a password typed during it. */
 export interface AuthHandle {
@@ -153,6 +159,25 @@ async function askForPassword(subject: AuthSubject, signIn: SignIn): Promise<Aut
   return answer;
 }
 
+function needsKeyPassphrase(key: Buffer): boolean {
+  const parsed = ssh2.utils.parseKey(key);
+  return parsed instanceof Error && /encrypted.*no passphrase given/i.test(parsed.message);
+}
+
+async function askForKeyPassphrase(subject: AuthSubject, signIn: SignIn): Promise<string> {
+  if (!signIn.ask)
+    throw new Error(`The private key for ${labelOf(subject)} needs a passphrase, but there is no window to ask in`);
+  const answer = await signIn.ask({
+    sessionLabel: labelOf(subject),
+    title: subject.role === "jump" ? "Jump host key passphrase" : "Private key passphrase",
+    instructions: "Enter the passphrase for the selected private key.",
+    prompts: [{ prompt: "Passphrase:", echo: false }],
+  });
+  const passphrase = answer.answers[0] ?? "";
+  if (!passphrase) throw new Error("No private key passphrase was provided");
+  return passphrase;
+}
+
 /**
  * Fills in `config`'s credentials for `subject` and wires keyboard-interactive
  * on `client`. Call before client.connect(). Throws (before connecting) for a
@@ -176,7 +201,11 @@ export async function configureAuth(
       );
     }
     config.privateKey = await deps.readFile(subject.privateKeyPath);
-    if (subject.secret) config.passphrase = subject.secret;
+    let passphrase = subject.secret ?? (await deps.managedKeyPassphrase?.(subject.privateKeyPath));
+    if (!passphrase && needsKeyPassphrase(config.privateKey)) {
+      passphrase = await askForKeyPassphrase(subject, signIn);
+    }
+    if (passphrase) config.passphrase = passphrase;
   } else if (subject.authType === "agent") {
     config.agent = await deps.findAgent();
   } else {

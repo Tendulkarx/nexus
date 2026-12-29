@@ -56,7 +56,7 @@ import { joinPath, type TransferSource } from "./transfer-plan";
 
 // CodeMirror and its languages load only when someone opens Quick Edit.
 
-const SEARCHABLE_PROTOCOLS: SessionInfo["protocol"][] = ["sftp", "ssh"];
+const SEARCHABLE_PROTOCOLS: SessionInfo["protocol"][] = ["ftp", "ftps", "sftp", "ssh"];
 
 /** Rows rendered beyond the visible ones, so fast scrolling doesn't show gaps. */
 /** Quick Edit on a selection opens at most this many files at once. */
@@ -249,6 +249,7 @@ export const FilePane = React.memo(function FilePane({
 
   const isRemote = mode === "remote";
   const searchable = isRemote && SEARCHABLE_PROTOCOLS.includes(protocol);
+  const supportsContentSearch = protocol === "sftp" || protocol === "ssh";
   const placesEnabled = isRemote && !!profileId;
   const showHidden = usePreferences((p) => p.files.showHiddenFiles);
   const [storedSort, setStoredSort] = usePersistedState<unknown>(`nexus:files:sort:${mode}`, null);
@@ -991,7 +992,7 @@ export const FilePane = React.memo(function FilePane({
               size="small"
               iconOnly
               onClick={() => setShowSearch(true)}
-              aria-label="Search file contents in this folder"
+              aria-label="Search file and folder names or contents in this folder"
             >
               <SearchIcon className="size-3.5 text-secondary" />
             </Button>
@@ -1240,6 +1241,7 @@ export const FilePane = React.memo(function FilePane({
           onClose={() => setShowSearch(false)}
           onOpenMatch={(match) => openInEditor(sessionId, match.path, { line: match.line, snippet: match.snippet })}
           onNavigate={onNavigate}
+          supportsContent={supportsContentSearch}
         />
       )}
 

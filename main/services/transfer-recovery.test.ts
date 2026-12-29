@@ -23,6 +23,7 @@ import type { SessionInfo, TransferFileStamp, TransferItem } from "@shared/ipc-c
 type Files = Map<string, TransferFileStamp>;
 const stamp = (size: number, mtime = 1000): TransferFileStamp => ({ size, mtime, isDir: false });
 const settle = () => new Promise((r) => setTimeout(r, 0));
+const testResumeToken = ["00000000", "0000", "4000", "8000", "000000000000"].join("-");
 
 /** transfers.json, surviving "restarts". Goes through JSON like the real one. */
 function disk() {
@@ -219,6 +220,22 @@ describe("pausing and restoring", () => {
     expect(decodeTransfers({ ...file, transfers: [good, ...bad] })).toHaveLength(1);
     expect(decodeTransfers("nonsense")).toEqual([]);
     expect(encodeTransfers(decodeTransfers(file))).toEqual(file);
+  });
+
+  it("preserves a partial token and its full review path when a new source was approved", async () => {
+    const saved = disk();
+    const first = await failedUpload(stamp(5), saved);
+    await first.manager.flush();
+    const file = JSON.parse(saved.text()) as TransferFile;
+    const token = testResumeToken;
+    const message = `Partial needs review (local): /${"long-segment/".repeat(40)}file\nInspect it.`;
+    file.transfers[0]!.resumeToken = token;
+    file.transfers[0]!.resumeStagedPath = "/prior/target/.partial";
+    file.transfers[0]!.message = message;
+    delete file.transfers[0]!.resumeFingerprint;
+    const decoded = decodeTransfers(file);
+    expect(decoded[0]).toMatchObject({ resumeToken: token, resumeStagedPath: "/prior/target/.partial", message });
+    expect(encodeTransfers(decoded).transfers[0]?.message).toBe(message);
   });
 });
 
@@ -595,7 +612,15 @@ describe("a folder's file, checked against what the plan saw", () => {
     const saved = disk();
     const before = world(saved);
     before.sessions.clear();
-    const origin = { profileId: "p", name: "web", protocol: "sftp" as const, host: "web-1", port: 22, username: "u", jumpHost: null };
+    const origin = {
+      profileId: "p",
+      name: "web",
+      protocol: "sftp" as const,
+      host: "web-1",
+      port: 22,
+      username: "u",
+      jumpHost: null,
+    };
     const { transferId } = before.manager.startTracked("upload", "s1", "/l/a", "/r/a", {
       origin,
       expectedDestination: stamp(5),
@@ -636,17 +661,20 @@ describe("a source that changes", () => {
     expect(w.done(id)).toBe(true);
   });
 
-  it.each([undefined, stamp(5)])("stops an upload changed while it was being sent (destination: %o)", async (before) => {
-    const w = world();
-    w.local.set("/l/a", stamp(10));
-    if (before) w.remote.set("/r/a", before);
-    const { done } = w.manager.startTracked("upload", "s1", "/l/a", "/r/a");
-    await settle();
-    w.local.set("/l/a", stamp(10, 2000));
-    w.running[0]!.finish();
-    expect(await done).toMatchObject({ ok: false, conflict: "source-changed" });
-    expect(w.remote.get("/r/a")).toEqual(before);
-  });
+  it.each([undefined, stamp(5)])(
+    "stops an upload changed while it was being sent (destination: %o)",
+    async (before) => {
+      const w = world();
+      w.local.set("/l/a", stamp(10));
+      if (before) w.remote.set("/r/a", before);
+      const { done } = w.manager.startTracked("upload", "s1", "/l/a", "/r/a");
+      await settle();
+      w.local.set("/l/a", stamp(10, 2000));
+      w.running[0]!.finish();
+      expect(await done).toMatchObject({ ok: false, conflict: "source-changed" });
+      expect(w.remote.get("/r/a")).toEqual(before);
+    },
+  );
 
   it("stops a retry changed while it was being sent", async () => {
     const w = await failedUpload(stamp(5));

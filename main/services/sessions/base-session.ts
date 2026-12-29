@@ -4,12 +4,15 @@
  */
 import type { DirListing, SessionInfo, TransferFileStamp } from "@shared/ipc-contract";
 
+import type { TransferResumeContext } from "./transfer-resume.js";
+export type { TransferResumeContext } from "./transfer-resume.js";
+
 export type ProgressCallback = (transferred: number, total: number) => void;
 
 /**
  * Run once the data has arrived, right before it replaces the destination. Throwing stops the
- * transfer there: the destination is left alone and the temporary file is removed. "absent" means
- * nothing was there, so if the server then says otherwise, what it has must not be moved aside.
+ * transfer there: the destination is left alone. "absent" means nothing was there, so if the server
+ * then says otherwise, what it has must not be moved aside. A resumable staging file stays available.
  */
 export type BeforeReplace = () => Promise<"absent" | void>;
 
@@ -51,6 +54,7 @@ export abstract class BaseSession {
     onProgress: ProgressCallback,
     signal: AbortSignal,
     beforeReplace?: BeforeReplace,
+    resume?: TransferResumeContext,
   ): Promise<void>;
 
   abstract download(
@@ -59,6 +63,7 @@ export abstract class BaseSession {
     onProgress: ProgressCallback,
     signal: AbortSignal,
     beforeReplace?: BeforeReplace,
+    resume?: TransferResumeContext,
   ): Promise<void>;
 
   /** Reads up to maxBytes of a remote file into memory (for preview/edit). */

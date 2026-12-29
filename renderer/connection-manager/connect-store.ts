@@ -122,7 +122,7 @@ function reportFailure(
 /** Connects a saved profile. Resolves to the new session, or null if cancelled or failed (already reported). */
 export async function connectProfile(
   profile: ConnectionProfileDTO,
-  options: { secret?: string } = {},
+  options: { secret?: string; beforeOpen?: (info: SessionInfo) => void } = {},
 ): Promise<SessionInfo | null> {
   if (state.connecting.has(profile.id)) return null;
   let secret = options.secret;
@@ -135,6 +135,12 @@ export async function connectProfile(
   try {
     const info = await ipc.session.connect({ profileId: profile.id, secret: secret || undefined });
     toast.dismiss(failureToastId(profile, profile.id));
+    try {
+      options.beforeOpen?.(info);
+    } catch (error) {
+      await ipc.session.disconnect({ sessionId: info.sessionId }).catch(() => {});
+      throw error;
+    }
     openSession(info);
     return info;
   } catch (err) {

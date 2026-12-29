@@ -36,6 +36,7 @@ import { canSplit, closePane, singlePane, splitPane, type SplitDirection, type T
 import type { SessionInfo } from "@shared/ipc-contract";
 import { usePreferences } from "@renderer/lib/preferences";
 import { formatAccelerator } from "@shared/shortcuts";
+import { getSavedTerminalTabs, setSavedTerminalTabs } from "@renderer/lib/saved-workspaces";
 
 interface TerminalTabsProps {
   session: SessionInfo;
@@ -71,8 +72,18 @@ export const TerminalTabs = React.memo(function TerminalTabs({
 }: TerminalTabsProps) {
   const splitRight = usePreferences((p) => p.shortcuts.splitRight);
   const splitDown = usePreferences((p) => p.shortcuts.splitDown);
-  const [tabs, setTabs] = React.useState<TerminalTab[]>(() => [newTab()]);
-  const [activeId, setActiveId] = React.useState<string>(() => tabs[0].id);
+  const [tabs, setTabs] = React.useState<TerminalTab[]>(() => {
+    const saved = getSavedTerminalTabs(session.sessionId);
+    return saved?.tabs.map((tab) => ({ id: tab.id, label: tab.label, layout: tab.layout })) ?? [newTab()];
+  });
+  const [activeId, setActiveId] = React.useState<string>(() => {
+    const saved = getSavedTerminalTabs(session.sessionId);
+    if (saved?.activeId && saved.tabs.some((tab) => tab.id === saved.activeId)) return saved.activeId;
+    return tabs[0].id;
+  });
+  React.useEffect(() => {
+    setSavedTerminalTabs(session.sessionId, tabs, activeId);
+  }, [session.sessionId, tabs, activeId]);
   /** The latest tabs, for closes that finish after a confirmation dialog. */
   const tabsRef = React.useRef(tabs);
   tabsRef.current = tabs;

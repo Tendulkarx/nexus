@@ -3,14 +3,18 @@
  * Deleting moves items to the Bin (shell.trashItem) so a slip is recoverable.
  */
 import * as fs from "fs/promises";
+import * as syncFs from "fs";
 import * as os from "os";
 import * as path from "path";
 
 import { shell } from "electron";
 
 import { mapLimit } from "./concurrency.js";
+import { writeFileAtomic } from "./atomic-write.js";
+import { stampLocal } from "./transfer-checks.js";
+import { contentVersion, MISSING_VERSION } from "./remote-version.js";
 
-import type { DirListing, FsEntry, LocalRoots } from "@shared/ipc-contract";
+import type { DirListing, FsEntry, LocalRoots, LocalWriteFileResult } from "@shared/ipc-contract";
 
 function formatMode(mode: number): string {
   const perms = ["r", "w", "x"];
@@ -87,6 +91,64 @@ export class LocalFsService {
     } finally {
       await handle.close();
     }
+  }
+
+  async writeTextFileVerified(
+    filePath: string,
+    content: string,
+    expectedVersion: string,
+  ): Promise<LocalWriteFileResult> {
+    // A symlink is a path to the real file, not the file to replace. Replacing
+    // the link itself would silently change what the symlink means.
+    let targetPath = filePath;
+    try {
+      const st = await fs.lstat(filePath);
+      if (st.isSymbolicLink()) targetPath = await fs.realpath(filePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+
+    const versionNow = (): string | null => {
+      try {
+        const stat = syncFs.statSync(targetPath);
+        if (!stat.isFile() || stat.size > 64 * 1024 * 1024) return null;
+        return contentVersion(syncFs.readFileSync(targetPath));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") return null;
+        try {
+          syncFs.lstatSync(targetPath);
+          return null;
+        } catch (lstatError) {
+          return (lstatError as NodeJS.ErrnoException).code === "ENOENT" ? MISSING_VERSION : null;
+        }
+      }
+    };
+    const conflict = (): LocalWriteFileResult => {
+      const currentVersion = versionNow();
+      return {
+        status: "conflict",
+        reason: currentVersion === null ? "unverified" : currentVersion === MISSING_VERSION ? "missing" : "changed",
+        currentVersion,
+      };
+    };
+    if (versionNow() !== expectedVersion) return conflict();
+
+    let mode = 0o600;
+    try {
+      mode = syncFs.statSync(targetPath).mode & 0o777;
+    } catch {
+      mode = 0o600;
+    }
+
+    const committed = await writeFileAtomic(targetPath, Buffer.from(content, "utf-8"), {
+      mode,
+      shouldCommit: () => versionNow() === expectedVersion,
+    });
+    if (!committed) return conflict();
+
+    const saved = await stampLocal(targetPath);
+    if (!saved) throw new Error("The local file was written but couldn't be rechecked.");
+    return { status: "saved", stamp: saved, version: contentVersion(Buffer.from(content, "utf-8")) };
   }
 
   async mkdir(dirPath: string): Promise<void> {

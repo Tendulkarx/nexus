@@ -282,6 +282,13 @@ describe("what the server can and can't tell", () => {
     expect(await read(localRoot, "a.txt")).toBe("remote!");
   });
 
+  it("does not include a local symlink that leaves the sync folder", async () => {
+    const outside = path.join(tmp, "outside.txt");
+    await fs.writeFile(outside, "outside");
+    await fs.symlink(outside, path.join(localRoot, "linked.txt"));
+    expect(await preview("upload")).toEqual([]);
+  });
+
   it.each<SyncResolution>(["local", "remote"])("replaces nothing when it reports no times (choosing %s)", async (choice) => {
     connect("ftp");
     adjustStat = (stamp) => stamp && { ...stamp, mtime: 0 };

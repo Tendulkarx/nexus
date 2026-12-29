@@ -6,7 +6,16 @@
  */
 import { addOpenSession, closeOpenSession } from "../lib/open-sessions-store";
 
-export type ToolId = "port-scanner" | "network-scanner" | "diff" | "folder-compare" | "homebrew" | "cron" | "transfers";
+export type ToolId =
+  | "port-scanner"
+  | "network-scanner"
+  | "diff"
+  | "folder-compare"
+  | "homebrew"
+  | "cron"
+  | "transfers"
+  | "ssh-keys"
+  | "remote-log";
 
 export const TOOL_IDS: readonly ToolId[] = [
   "transfers",
@@ -16,6 +25,8 @@ export const TOOL_IDS: readonly ToolId[] = [
   "folder-compare",
   "homebrew",
   "cron",
+  "ssh-keys",
+  "remote-log",
 ];
 
 export const TOOL_INFO: Record<ToolId, { name: string; description: string }> = {
@@ -26,6 +37,8 @@ export const TOOL_INFO: Record<ToolId, { name: string; description: string }> = 
   "folder-compare": { name: "Folder compare", description: "Compare two local folders" },
   homebrew: { name: "Homebrew", description: "Install and update tools and apps" },
   cron: { name: "Cron", description: "Edit scheduled jobs on a server or this Mac" },
+  "ssh-keys": { name: "SSH keys", description: "Generate, import and organize private SSH keys" },
+  "remote-log": { name: "Remote log", description: "Follow and filter a log on this Mac or an SSH/SFTP server" },
 };
 
 const PREFIX = "tool:";

@@ -1,6 +1,17 @@
 import * as React from "react";
 import type { ComponentType } from "react";
-import { Loader2Icon, RadarIcon, NetworkIcon, DiffIcon, FolderTreeIcon, BeerIcon, CalendarClockIcon, ArrowDownUpIcon } from "lucide-react";
+import {
+  Loader2Icon,
+  RadarIcon,
+  NetworkIcon,
+  DiffIcon,
+  FolderTreeIcon,
+  BeerIcon,
+  CalendarClockIcon,
+  ArrowDownUpIcon,
+  ScrollTextIcon,
+  KeyRoundIcon,
+} from "lucide-react";
 import type { ToolId } from "./tool-tabs";
 
 export const TOOL_ICONS: Record<ToolId, ComponentType<{ className?: string }>> = {
@@ -11,6 +22,8 @@ export const TOOL_ICONS: Record<ToolId, ComponentType<{ className?: string }>> =
   "folder-compare": FolderTreeIcon,
   homebrew: BeerIcon,
   cron: CalendarClockIcon,
+  "ssh-keys": KeyRoundIcon,
+  "remote-log": ScrollTextIcon,
 };
 
 /** Props every tool may use: whether its tab is in front (e.g. to stop polling while hidden). */
@@ -29,6 +42,8 @@ const TOOL_COMPONENTS: Record<ToolId, React.LazyExoticComponent<ComponentType<To
   "folder-compare": React.lazy(() => import("./folder-compare").then((m) => ({ default: m.FolderCompareTool }))),
   homebrew: React.lazy(() => import("./homebrew-tool").then((m) => ({ default: m.HomebrewTool }))),
   cron: React.lazy(() => import("./cron-tool").then((m) => ({ default: m.CronTool }))),
+  "ssh-keys": React.lazy(() => import("./ssh-key-tool").then((m) => ({ default: m.SshKeyTool }))),
+  "remote-log": React.lazy(() => import("./remote-log-tool").then((m) => ({ default: m.RemoteLogTool }))),
 };
 
 function ToolFallback() {

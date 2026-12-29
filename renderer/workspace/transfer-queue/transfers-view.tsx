@@ -14,6 +14,7 @@ import { formatBytes, formatDuration, formatSpeed } from "@renderer/workspace/fi
 import { EmptyResults, ToolLayout } from "@renderer/tools/tool-layout";
 import { buildQueueRows, hasClearable } from "./queue-rows";
 import { ProgressBar, TransferRows, attentionText } from "./transfer-rows";
+import { ScheduledTransfers } from "./scheduled-transfers";
 
 const Section = React.memo(function Section({ section }: { section: TransferSection }) {
   const { name, address, items, summary } = section;
@@ -85,6 +86,7 @@ export function TransfersView() {
         )
       }
     >
+      <ScheduledTransfers />
       {sections.length === 0 ? (
         <EmptyResults>No transfers yet. Uploads and downloads from any session show up here.</EmptyResults>
       ) : (

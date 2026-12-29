@@ -8,6 +8,7 @@ const trashItem = vi.fn(async (_p: string) => undefined);
 vi.mock("electron", () => ({ shell: { trashItem: (p: string) => trashItem(p) } }));
 
 const { LocalFsService } = await import("./local-fs.js");
+const { contentVersion, MISSING_VERSION } = await import("./remote-version.js");
 
 let dir: string;
 beforeEach(async () => {
@@ -47,5 +48,59 @@ describe("LocalFsService", () => {
     trashItem.mockRejectedValue(new Error("No Bin on this volume"));
     await expect(new LocalFsService().delete(target, true)).rejects.toThrow(/Couldn't move "keep" to the Bin/);
     expect((await fs.stat(target)).isDirectory()).toBe(true);
+  });
+
+  it("writes locally only when the previewed stamp is unchanged", async () => {
+    const target = path.join(dir, "a.txt");
+    await fs.writeFile(target, "old");
+    const expected = contentVersion(Buffer.from("old"));
+    const service = new LocalFsService();
+    expect(await service.writeTextFileVerified(target, "new", expected)).toEqual({
+      status: "saved",
+      stamp: expect.any(Object),
+      version: contentVersion(Buffer.from("new")),
+    });
+    expect(await fs.readFile(target, "utf8")).toBe("new");
+  });
+
+  it("does not overwrite a locally changed file without explicit confirmation", async () => {
+    const target = path.join(dir, "a.txt");
+    await fs.writeFile(target, "old");
+    const expected = contentVersion(Buffer.from("old"));
+    await fs.writeFile(target, "alt");
+    const result = await new LocalFsService().writeTextFileVerified(target, "mine", expected);
+    expect(result).toMatchObject({ status: "conflict", reason: "changed" });
+    expect(await fs.readFile(target, "utf8")).toBe("alt");
+  });
+
+  it("rechecks the version accepted at a conflict prompt", async () => {
+    const target = path.join(dir, "a.txt");
+    await fs.writeFile(target, "newer");
+    const accepted = contentVersion(Buffer.from("newer"));
+    await fs.writeFile(target, "other");
+    const result = await new LocalFsService().writeTextFileVerified(target, "mine", accepted);
+    expect(result).toMatchObject({ status: "conflict", reason: "changed" });
+    expect(await fs.readFile(target, "utf8")).toBe("other");
+  });
+
+  it("writes through a symlink instead of replacing the link", async () => {
+    const target = path.join(dir, "target.txt");
+    const link = path.join(dir, "a.txt");
+    await fs.writeFile(target, "old");
+    await fs.symlink(target, link);
+    const expected = contentVersion(Buffer.from("old"));
+    const service = new LocalFsService();
+    expect((await service.writeTextFileVerified(link, "new", expected)).status).toBe("saved");
+    expect((await fs.lstat(link)).isSymbolicLink()).toBe(true);
+    expect(await fs.readFile(target, "utf8")).toBe("new");
+  });
+
+  it("can recreate a file explicitly after it was deleted from the preview", async () => {
+    const target = path.join(dir, "a.txt");
+    await fs.writeFile(target, "old");
+    await fs.rm(target);
+    const result = await new LocalFsService().writeTextFileVerified(target, "new", MISSING_VERSION);
+    expect(result.status).toBe("saved");
+    expect(await fs.readFile(target, "utf8")).toBe("new");
   });
 });

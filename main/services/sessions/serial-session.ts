@@ -152,6 +152,8 @@ export class SerialSession implements TerminalCapableSession {
       protocol: profile.protocol,
       host: profile.host,
       username: "",
+      port: profile.port || DEFAULT_BAUD,
+      jumpHost: null,
       homeDir: "",
       supportsTerminal: true,
       kind: "terminal",

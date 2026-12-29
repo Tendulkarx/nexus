@@ -1,6 +1,7 @@
 import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
+import { createHash } from "crypto";
 import type { Writable } from "stream";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -19,6 +20,8 @@ class FakeFtpClient {
   static hangOn: string | null = null;
   /** Whether listings include "." and ".." (and so dotfiles), as most answers to LIST -a do. */
   static listsDots = true;
+  static supportsRest = true;
+  static supportsAppe = true;
   static unreadableDir: string | null = null;
   static rnfrRefusal = "550 RNFR command failed.";
   closed = false;
@@ -80,8 +83,11 @@ class FakeFtpClient {
       return data.length;
     }),
   );
-  downloadTo = vi.fn((dest: string | Writable, from: string) =>
+  downloadTo = vi.fn((dest: string | Writable, from: string, startAt = 0) =>
     this.task(async () => {
+      if (startAt > 0 && !FakeFtpClient.supportsRest) {
+        throw Object.assign(new Error("502 REST is not supported"), { code: 502 });
+      }
       const data = remote.get(from);
       if (!data) throw new Error("550 No such file");
       if (FakeFtpClient.hangOn === from) {
@@ -94,9 +100,16 @@ class FakeFtpClient {
         });
         throw new Error("Client is closed because the user closed it");
       }
-      this.progress?.({ bytes: data.length });
-      if (typeof dest === "string") await fs.writeFile(dest, data);
-      else dest.write(data);
+      const remainder = data.subarray(startAt);
+      this.progress?.({ bytes: remainder.length });
+      if (typeof dest === "string") {
+        const handle = await fs.open(dest, startAt > 0 ? "r+" : "w");
+        try {
+          await handle.write(remainder, 0, remainder.length, startAt);
+        } finally {
+          await handle.close();
+        }
+      } else dest.write(remainder);
       return { code: 226 };
     }),
   );
@@ -105,6 +118,19 @@ class FakeFtpClient {
       const data = await fs.readFile(src);
       remote.set(to, data);
       this.progress?.({ bytes: data.length });
+      return { code: 226 };
+    }),
+  );
+  appendFrom = vi.fn((src: string, to: string, options: { localStart?: number } = {}) =>
+    this.task(async () => {
+      if (!FakeFtpClient.supportsAppe) {
+        throw Object.assign(new Error("502 APPE is not supported"), { code: 502 });
+      }
+      const data = await fs.readFile(src);
+      const offset = options.localStart ?? 0;
+      const existing = remote.get(to) ?? Buffer.alloc(0);
+      remote.set(to, Buffer.concat([existing, data.subarray(offset)]));
+      this.progress?.({ bytes: data.length - offset });
       return { code: 226 };
     }),
   );
@@ -120,7 +146,9 @@ class FakeFtpClient {
   send = vi.fn((cmd: string) =>
     this.task(() => {
       if (cmd.startsWith("RNFR ") && remote.has(cmd.slice(5))) return { code: 350 };
-      throw Object.assign(new Error(FakeFtpClient.rnfrRefusal), { code: Number(FakeFtpClient.rnfrRefusal.slice(0, 3)) });
+      throw Object.assign(new Error(FakeFtpClient.rnfrRefusal), {
+        code: Number(FakeFtpClient.rnfrRefusal.slice(0, 3)),
+      });
     }),
   );
   remove = vi.fn((p: string) => this.task(() => (remote.delete(p), { code: 250 })));
@@ -142,6 +170,11 @@ vi.mock("basic-ftp", () => ({
 
 const { FtpSession, permissionsToOctal, provesAbsence } = await import("./ftp-session.js");
 const { TransferCanceledError } = await import("./base-session.js");
+const { localResumePartPath, remoteResumePartPath } = await import("./transfer-resume.js");
+const { TransferConflictError } = await import("../transfer-checks.js");
+
+const fingerprint = (data: Buffer) => createHash("sha256").update(data).digest("hex");
+const testResumeToken = ["00000000", "0000", "4000", "8000", "000000000000"].join("-");
 
 const profile: ConnectionProfile = {
   id: "p",
@@ -159,6 +192,8 @@ let dir: string;
 beforeEach(async () => {
   FakeFtpClient.instances = [];
   FakeFtpClient.listsDots = true;
+  FakeFtpClient.supportsRest = true;
+  FakeFtpClient.supportsAppe = true;
   FakeFtpClient.unreadableDir = null;
   FakeFtpClient.rnfrRefusal = "550 RNFR command failed.";
   remote.clear();
@@ -220,6 +255,207 @@ describe("FtpSession", () => {
     expect(client.sendIgnoringError.mock.calls[0]![0]).toMatch(/^SITE CHMOD 755 /);
     expect(remote.get("/home/run.sh")?.toString()).toBe("new");
     expect([...remote.keys()]).toEqual(["/home/run.sh"]);
+  });
+
+  it("resumes a verified FTP upload suffix with APPE", async () => {
+    const data = Buffer.from("verified-upload-content");
+    const offset = 8;
+    const src = path.join(dir, "resume-upload.bin");
+    await fs.writeFile(src, data);
+    const token = testResumeToken;
+    const temp = remoteResumePartPath("/home/resume-upload.bin", token);
+    remote.set(temp, data.subarray(0, offset));
+    const session = await FtpSession.connect("s", profile, "pw");
+    const resume = {
+      transferId: "resume-upload",
+      fingerprint: fingerprint(data),
+      token,
+      sourceStamp: { size: data.length, mtime: 1, isDir: false },
+      destinationStamp: null,
+      save: vi.fn(),
+    };
+
+    await session.upload(src, "/home/resume-upload.bin", () => {}, new AbortController().signal, undefined, resume);
+
+    expect(transferClients()[0]!.appendFrom).toHaveBeenCalledWith(src, temp, { localStart: offset });
+    expect(remote.get("/home/resume-upload.bin")).toEqual(data);
+    expect(remote.has(temp)).toBe(false);
+  });
+
+  it("reports the retained remote partial when APPE is unsupported", async () => {
+    const data = Buffer.from("verified-upload-content");
+    const src = path.join(dir, "unsupported-appe.bin");
+    await fs.writeFile(src, data);
+    const token = testResumeToken;
+    const oldTemp = remoteResumePartPath("/home/unsupported-appe.bin", token);
+    const partial = data.subarray(0, 7);
+    remote.set(oldTemp, partial);
+    FakeFtpClient.supportsAppe = false;
+    const session = await FtpSession.connect("s", profile, "pw");
+    const resume = {
+      transferId: "unsupported-appe",
+      fingerprint: fingerprint(data),
+      token,
+      stagedPath: oldTemp,
+      sourceStamp: { size: data.length, mtime: 1, isDir: false },
+      destinationStamp: null,
+      save: vi.fn(),
+    };
+
+    await expect(
+      session.upload(src, "/home/unsupported-appe.bin", () => {}, new AbortController().signal, undefined, resume),
+    ).rejects.toThrow(oldTemp);
+
+    const client = transferClients()[0]!;
+    expect(client.appendFrom).toHaveBeenCalledOnce();
+    expect(client.uploadFrom).not.toHaveBeenCalled();
+    expect(resume.save).not.toHaveBeenCalled();
+    expect(remote.get(oldTemp)).toEqual(partial);
+    expect(remote.has("/home/unsupported-appe.bin")).toBe(false);
+  });
+
+  it("reports a mismatched FTP partial without appending or abandoning it", async () => {
+    const data = Buffer.from("verified-upload-content");
+    const src = path.join(dir, "tampered-upload.bin");
+    await fs.writeFile(src, data);
+    const token = testResumeToken;
+    const oldTemp = remoteResumePartPath("/home/tampered-upload.bin", token);
+    const tampered = Buffer.from("bad-prefix");
+    remote.set(oldTemp, tampered);
+    const session = await FtpSession.connect("s", profile, "pw");
+    const resume = {
+      transferId: "tampered-upload",
+      fingerprint: fingerprint(data),
+      token,
+      stagedPath: oldTemp,
+      sourceStamp: { size: data.length, mtime: 1, isDir: false },
+      destinationStamp: null,
+      save: vi.fn(),
+    };
+
+    await expect(
+      session.upload(src, "/home/tampered-upload.bin", () => {}, new AbortController().signal, undefined, resume),
+    ).rejects.toThrow(oldTemp);
+
+    const client = transferClients()[0]!;
+    expect(client.appendFrom).not.toHaveBeenCalled();
+    expect(resume.save).not.toHaveBeenCalled();
+    expect(remote.has("/home/tampered-upload.bin")).toBe(false);
+    expect(remote.get(oldTemp)).toEqual(tampered);
+  });
+
+  it("reports FTP partials hidden from server listings without deleting them", async () => {
+    const data = Buffer.from("verified-upload-content");
+    const src = path.join(dir, "hidden-upload.bin");
+    await fs.writeFile(src, data);
+    const token = testResumeToken;
+    const oldTemp = remoteResumePartPath("/home/hidden-upload.bin", token);
+    const partial = data.subarray(0, 7);
+    remote.set(oldTemp, partial);
+    FakeFtpClient.listsDots = false;
+    const session = await FtpSession.connect("s", profile, "pw");
+    const resume = {
+      transferId: "hidden-upload",
+      fingerprint: fingerprint(data),
+      token,
+      sourceStamp: { size: data.length, mtime: 1, isDir: false },
+      destinationStamp: null,
+      save: vi.fn(),
+    };
+
+    await expect(
+      session.upload(src, "/home/hidden-upload.bin", () => {}, new AbortController().signal, undefined, resume),
+    ).rejects.toThrow(oldTemp);
+
+    expect(transferClients()[0]!.appendFrom).not.toHaveBeenCalled();
+    expect(remote.get(oldTemp)).toEqual(partial);
+    expect(remote.has("/home/hidden-upload.bin")).toBe(false);
+  });
+
+  it("resumes FTP downloads only when source fingerprint and local prefix match", async () => {
+    const data = Buffer.from("download-source-content");
+    const remotePath = "/home/resume-download.bin";
+    const localPath = path.join(dir, "resume-download.bin");
+    const token = testResumeToken;
+    const offset = 9;
+    remote.set(remotePath, data);
+    await fs.writeFile(localPath, "old destination");
+    await fs.writeFile(localResumePartPath(localPath, token), data.subarray(0, offset));
+    const session = await FtpSession.connect("s", profile, "pw");
+    const resume = {
+      transferId: "resume-download",
+      fingerprint: fingerprint(data),
+      token,
+      sourceStamp: { size: data.length, mtime: 1, isDir: false },
+      destinationStamp: { size: 15, mtime: 2, isDir: false },
+      save: vi.fn(),
+    };
+
+    await session.download(remotePath, localPath, () => {}, new AbortController().signal, undefined, resume);
+
+    const transfer = transferClients()[0]!;
+    expect(transfer.downloadTo).toHaveBeenCalledWith(localResumePartPath(localPath, token), remotePath, offset);
+    expect(await fs.readFile(localPath)).toEqual(data);
+  });
+
+  it("reports the retained local partial when REST is unsupported", async () => {
+    const data = Buffer.from("download-source-content");
+    const remotePath = "/home/unsupported-rest.bin";
+    const localPath = path.join(dir, "unsupported-rest.bin");
+    const token = testResumeToken;
+    const offset = 8;
+    remote.set(remotePath, data);
+    await fs.writeFile(localPath, "old destination");
+    const oldPart = localResumePartPath(localPath, token);
+    const partial = data.subarray(0, offset);
+    await fs.writeFile(oldPart, partial);
+    FakeFtpClient.supportsRest = false;
+    const session = await FtpSession.connect("s", profile, "pw");
+    const resume = {
+      transferId: "unsupported-rest",
+      fingerprint: fingerprint(data),
+      token,
+      stagedPath: oldPart,
+      sourceStamp: { size: data.length, mtime: 1, isDir: false },
+      destinationStamp: { size: 15, mtime: 2, isDir: false },
+      save: vi.fn(),
+    };
+
+    await expect(
+      session.download(remotePath, localPath, () => {}, new AbortController().signal, undefined, resume),
+    ).rejects.toThrow(oldPart);
+
+    const client = transferClients()[0]!;
+    expect(client.downloadTo).toHaveBeenCalledWith(oldPart, remotePath, offset);
+    expect(resume.save).not.toHaveBeenCalled();
+    expect(await fs.readFile(oldPart)).toEqual(partial);
+    expect(await fs.readFile(localPath, "utf8")).toBe("old destination");
+  });
+
+  it("refuses an FTP resume when the source fingerprint changed", async () => {
+    const remotePath = "/home/changed-resume.bin";
+    const localPath = path.join(dir, "changed-resume.bin");
+    const token = testResumeToken;
+    const old = Buffer.from("old source contents");
+    remote.set(remotePath, Buffer.from("new source contents"));
+    await fs.writeFile(localPath, "keep destination");
+    const partPath = localResumePartPath(localPath, token);
+    await fs.writeFile(partPath, old.subarray(0, 5));
+    const session = await FtpSession.connect("s", profile, "pw");
+    const resume = {
+      transferId: "changed-resume",
+      fingerprint: fingerprint(old),
+      token,
+      sourceStamp: { size: old.length, mtime: 1, isDir: false },
+      destinationStamp: { size: 16, mtime: 2, isDir: false },
+      save: vi.fn(),
+    };
+
+    await expect(
+      session.download(remotePath, localPath, () => {}, new AbortController().signal, undefined, resume),
+    ).rejects.toBeInstanceOf(TransferConflictError);
+    expect(await fs.readFile(localPath, "utf8")).toBe("keep destination");
+    expect(await fs.readFile(partPath)).toEqual(old.subarray(0, 5));
   });
 
   it("cancelling a queued transfer never runs it, and the running one is unaffected", async () => {
@@ -321,23 +557,32 @@ describe("FtpSession", () => {
     await expect(session.stat("/home/b.txt")).rejects.toThrow(/doesn't say/);
   });
 
-  it.each(["500 what?", "550 Permission denied"])("needs a clear refusal of the path itself, not %s", async (refusal) => {
-    const session = await incompleteListing([502, "not implemented"]);
-    FakeFtpClient.rnfrRefusal = refusal;
-    await expect(session.stat("/home/b.txt")).rejects.toThrow(/doesn't say/);
-  });
+  it.each(["500 what?", "550 Permission denied"])(
+    "needs a clear refusal of the path itself, not %s",
+    async (refusal) => {
+      const session = await incompleteListing([502, "not implemented"]);
+      FakeFtpClient.rnfrRefusal = refusal;
+      await expect(session.stat("/home/b.txt")).rejects.toThrow(/doesn't say/);
+    },
+  );
 
   it("doesn't move aside a file that turns up where nothing was", async () => {
     const session = await FtpSession.connect("s", profile, "pw");
     const src = path.join(dir, "a");
     await fs.writeFile(src, "new");
     const upload = (found: "absent" | undefined) =>
-      session.upload(src, "/home/a", () => {}, new AbortController().signal, async () => {
-        remote.set("/home/a", Buffer.from("theirs"));
-        // A server that won't rename onto an existing file.
-        transferClients()[0]!.rename.mockRejectedValueOnce(new Error("553 File exists"));
-        return found;
-      });
+      session.upload(
+        src,
+        "/home/a",
+        () => {},
+        new AbortController().signal,
+        async () => {
+          remote.set("/home/a", Buffer.from("theirs"));
+          // A server that won't rename onto an existing file.
+          transferClients()[0]!.rename.mockRejectedValueOnce(new Error("553 File exists"));
+          return found;
+        },
+      );
     await expect(upload("absent")).rejects.toMatchObject({ conflict: { reason: "destination-unverified" } });
     expect([...remote].map(([k, v]) => [k, v.toString()])).toEqual([["/home/a", "theirs"]]);
     await upload(undefined); // agreed to: swapped as before

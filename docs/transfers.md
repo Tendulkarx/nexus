@@ -4,8 +4,13 @@ The Transfers tab lists every session's uploads and downloads. Open it from the 
 command palette. A transfer that fails, loses its connection or is cut off by quitting stays there and can be retried.
 Unfinished ones come back as paused after a restart and never start by themselves.
 
-Retry uses an open connection to the same server, or reconnects through the saved one. It always copies the file again
-from the beginning. Neither SFTP nor FTP transfers here resume part-way.
+Retry uses an open connection to the same server, or reconnects through the saved one. When the saved SHA-256
+fingerprint still matches the source and the staged partial hash matches the source prefix, Nexus
+continues from that byte offset. SFTP writes to a transfer-specific temporary file; FTP uses REST for downloads and
+APPE for uploads. FTP upload resume also requires the server listing to identify the private temp as a regular file.
+If the source changed, the transfer stops for a decision. A missing partial starts again from byte zero; if an existing
+partial cannot be verified, Nexus stops and shows its path for manual review instead of deleting or abandoning it.
+It never appends to an unverified partial or writes directly over the destination.
 
 ## What a retry checks
 
@@ -25,18 +30,18 @@ The source is checked as well:
 
 - An upload's source is noted when it is queued, and compared before copying and again before the upload is put in place.
   A file you edit while it waits or is being sent asks instead of going up as the one you picked.
-- A download's source is compared again only when the download would replace something. Into an empty place it finishes
-  even if the source changed, so a log that keeps growing can be fetched.
+- A persistent download fingerprints its source before copying and verifies the staged result, even into an empty
+  place. A file that changes while being read can therefore fail instead of producing a partial snapshot.
 - A file queued for download that changed on the server before its first attempt is downloaded as it is then.
 - On a server without modification times a download's source is compared by size alone.
 
-| | SFTP / SSH | FTP / FTPS |
-| --- | --- | --- |
-| At once per session | 3 | 1 |
-| Time precision | Whole seconds | Seconds with `MDTM`; otherwise from the listing, often to the minute |
-| No time from the server | Asks | Asks |
-| Server refuses the check | Asks | Asks |
-| Dropped connection noticed | At once | At the next command |
+|                            | SFTP / SSH    | FTP / FTPS                                                           |
+| -------------------------- | ------------- | -------------------------------------------------------------------- |
+| At once per session        | 3             | 1                                                                    |
+| Time precision             | Whole seconds | Seconds with `MDTM`; otherwise from the listing, often to the minute |
+| No time from the server    | Asks          | Asks                                                                 |
+| Server refuses the check   | Asks          | Asks                                                                 |
+| Dropped connection noticed | At once       | At the next command                                                  |
 
 ## When an FTP server counts as saying "nothing there"
 
@@ -62,21 +67,51 @@ A server that hides a file from its listing and also says it doesn't exist when 
 such a server then refuses to put the upload in place because of that file, Nexus stops and asks rather than moving the
 file aside. If it overwrites without complaint, nothing can be noticed.
 
+## Scheduled transfers
+
+The Transfers tab can schedule a one-time transfer of a single file through a saved SFTP, SSH, FTP or FTPS profile.
+Folders, ad-hoc connections and automatic overwrite are unsupported. Nexus must be running at the scheduled time;
+after a restart, a schedule whose time passed is marked missed and is never replayed. A run interrupted after it starts
+is marked failed rather than restarted automatically.
+
+Schedules store the profile id, server/account/route snapshot, paths, run time and (for uploads) the local source stamp
+in `transfer-schedules.json`. They never copy credentials; when a run starts, main uses the saved profile and its
+credential vault. A changed server, account or route must be rescheduled, and connections that need an interactive
+password or MFA prompt cannot be completed unattended. Unknown or changed SSH host keys still require the normal trust
+dialog, which may wait for a user. Uploads must still match the local source stamp captured when
+scheduled. Downloads capture the remote source when the run begins and verify it again during the copy. A destination
+must be empty when the transfer starts and remain empty until the atomic replace; an existing or unverifiable
+destination becomes a conflict and is not overwritten. Use the normal Transfers queue to review and retry a conflict
+or failure.
+
 ## Limits
 
 - A change that keeps both the size and the modification time isn't noticed. On FTP without `MDTM`, that includes a
   same-sized change within the same minute.
+- Resume uses a SHA-256 source fingerprint in addition to the size/time checks, and verifies the staged bytes before
+  continuing. This reads the source and staged partial before a retry; large transfers can therefore require
+  substantial extra I/O. If FTP refuses `REST` or `APPE`, hides a partial from listings, or cannot verify it, the
+  transfer stops and shows the partial path for review. Downloads without a usable source size cannot continue by offset.
 - A change in the instant between the last check and the rename isn't noticed. Neither protocol has a conditional rename.
+- Persistent downloads read the full remote file before copying it. Rapidly growing files may fail the fingerprint
+  check; pause writes or use the remote log viewer instead.
 - An existing file in a folder you can't add files to can't be replaced: there's no room for the temporary file, and
   writing straight over the original could leave it cut off. The upload fails and the server's copy stays as it was.
-- Losing the connection during an upload can leave a hidden `.<name>.<random>.nexus-part` file on the server.
+- Losing the connection can leave hidden staging files on the server or Mac. Nexus retains the partial for retry; if
+  it cannot safely reuse one, review the displayed path and move or remove it only if appropriate before retrying.
+  Transfers saved before byte-resume metadata was introduced start fresh rather than trusting their old partial.
+- Older SFTP upload retries without a recorded staging location stop for manual review: a destination symlink may
+  have pointed elsewhere, so the displayed candidate is not necessarily the original location.
+- Keep Both cannot change a stopped transfer's destination while it has a recorded partial. Keep that transfer listed
+  and start a separate transfer to the other name instead.
 - `transfers.json` can be a few seconds behind if Nexus crashes. A transfer that had just finished then comes back as
   paused, and retrying it finds the destination changed and asks.
 - Quick Connect transfers can't reconnect by themselves. Connect to the same server again, then retry.
 - Editing a saved connection's address, port, user or jump host makes its old transfers refuse to run on it.
 - Cancelled transfers can be retried until Nexus quits. Transfers started by a folder sync aren't kept after a restart;
   run the sync again.
-- Paths and server addresses are stored in `transfers.json`. File contents, passwords and passphrases aren't.
+- Paths, server addresses, a SHA-256 source fingerprint and an opaque temp token are stored in `transfers.json`.
+  File contents, passwords and passphrases aren't.
 
 ## Folder sync
 

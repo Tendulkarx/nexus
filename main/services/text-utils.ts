@@ -31,9 +31,23 @@ export function isUtf8(buffer: Buffer): boolean {
 
 /** Converts a raw buffer (already capped at PREVIEW_MAX_BYTES) into a text-preview result, detecting binary content. */
 export function toTextPreview(buffer: Buffer): ReadFileResult {
-  const isBinary = isBinaryContent(buffer);
+  // A read can end halfway through a multibyte UTF-8 character. In that case
+  // only classify the complete prefix; the preview is truncated and must not
+  // hide a valid text file solely because of the read boundary.
+  let utf8Boundary = buffer;
+  if (buffer.length >= PREVIEW_MAX_BYTES) {
+    let tail = buffer.length - 1;
+    while (tail >= 0 && tail >= buffer.length - 3 && (buffer[tail]! & 0xc0) === 0x80) tail--;
+    if (tail >= 0) {
+      const lead = buffer[tail]! & 0xf8;
+      const expected = lead === 0xf0 ? 4 : lead === 0xe0 ? 3 : (buffer[tail]! & 0xe0) === 0xc0 ? 2 : 1;
+      const available = buffer.length - tail;
+      if (available < expected) utf8Boundary = buffer.subarray(0, tail);
+    }
+  }
+  const isBinary = isBinaryContent(buffer) || (!utf8Boundary.length ? false : !isUtf8(utf8Boundary));
   return {
-    text: isBinary ? "" : buffer.toString("utf-8"),
+    text: isBinary ? "" : utf8Boundary.toString("utf-8"),
     size: buffer.length,
     truncated: buffer.length >= PREVIEW_MAX_BYTES,
     isBinary,

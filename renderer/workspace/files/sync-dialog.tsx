@@ -1,5 +1,15 @@
 import * as React from "react";
-import { RadioGroup, RadioGroupItem, Checkbox, SegmentedControl, Text, Label, Button, toast } from "@renderer/lib/ui";
+import {
+  RadioGroup,
+  RadioGroupItem,
+  Checkbox,
+  SegmentedControl,
+  Text,
+  Label,
+  Button,
+  toast,
+  AlertDialog,
+} from "@renderer/lib/ui";
 import { ArrowUpIcon, ArrowDownIcon, Trash2Icon, AlertTriangleIcon, Loader2Icon, GitCompareIcon } from "lucide-react";
 import { ipc } from "@renderer/lib/ipc";
 import { friendlyFsError } from "@shared/error-message";
@@ -8,12 +18,14 @@ import { cn } from "@renderer/lib/cn";
 import { PaneDialog, PaneDialogClose } from "./pane-dialog";
 import {
   choiceFor,
+  countDestructive,
   countPlan,
   describeSide,
   keptLocalNote,
   leftoverRows,
   resultHeadline,
   reviewedEntries,
+  selectedEntries,
   type LeftoverRow,
   type SyncChoices,
 } from "./sync-review";
@@ -86,6 +98,8 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
   const [diffEntry, setDiffEntry] = React.useState<SyncPlanEntry | null>(null);
   const [choices, setChoices] = React.useState<SyncChoices>(new Map());
   const [result, setResult] = React.useState<SyncExecuteResult | null>(null);
+  const [selected, setSelected] = React.useState<Set<string>>(new Set());
+  const [confirmOverwrite, setConfirmOverwrite] = React.useState(false);
   const isExecuting = runningId !== null;
 
   React.useEffect(() => {
@@ -96,6 +110,8 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
       setDiffEntry(null);
       setChoices(new Map());
       setResult(null);
+      setSelected(new Set());
+      setConfirmOverwrite(false);
     }
   }, [open]);
 
@@ -116,6 +132,7 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
     try {
       const plan = await ipc.sync.plan({ sessionId, localRoot, remoteRoot, mode, deleteOrphans });
       setEntries(plan.entries);
+      setSelected(new Set(plan.entries.map((entry) => entry.relPath)));
       setKeptLocal(plan.keptLocal ?? 0);
       setChoices(new Map());
       setResult(null);
@@ -129,6 +146,9 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
 
   async function handleConfirm() {
     if (!entries || isExecuting) return;
+    setConfirmOverwrite(false);
+    const selectedPlan = selectedEntries(entries, selected);
+    if (selectedPlan.length === 0) return;
     const syncId = newSyncId();
     setRunningId(syncId);
     setIsStopping(false);
@@ -138,7 +158,7 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
         sessionId,
         localRoot,
         remoteRoot,
-        entries: reviewedEntries(entries, choices),
+        entries: reviewedEntries(selectedPlan, choices),
         syncId,
       });
       if (outcome.failed.length > 0 || outcome.skipped.length > 0) {
@@ -168,8 +188,16 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
   }
 
   const isStale = previewedKey !== planKey(mode, deleteOrphans);
-  const { actions: actionableCount, skipped: skippedCount } = countPlan(entries ?? [], choices);
+  const visibleEntries = entries ? selectedEntries(entries, selected) : [];
+  const { actions: actionableCount, skipped: skippedCount } = countPlan(visibleEntries, choices);
   const confirmDisabled = !entries || isStale || isPreviewing || isExecuting || actionableCount === 0;
+  const overwriteCount = countDestructive(visibleEntries, choices);
+
+  function requestConfirm() {
+    if (confirmDisabled) return;
+    if (overwriteCount > 0) setConfirmOverwrite(true);
+    else void handleConfirm();
+  }
 
   return (
     <>
@@ -191,7 +219,7 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
               <PaneDialogClose asChild>
                 <Button variant="filled">{result ? "Close" : "Cancel"}</Button>
               </PaneDialogClose>
-              <Button variant="accent" disabled={confirmDisabled} onClick={() => void handleConfirm()}>
+              <Button variant="accent" disabled={confirmDisabled} onClick={requestConfirm}>
                 {`Sync ${actionableCount || ""}`.trim()}
               </Button>
             </>
@@ -229,6 +257,7 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
                 setMode(value as SyncMode);
                 setEntries(null);
                 setResult(null);
+                setSelected(new Set());
               }}
             >
               {MODE_OPTIONS.map((option) => (
@@ -253,6 +282,7 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
                 setDeleteOrphans(checked === true);
                 setEntries(null);
                 setResult(null);
+                setSelected(new Set());
               }}
             />
             <span>
@@ -272,6 +302,25 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
               </Text>
             )}
           </div>
+
+          {entries && !isStale && entries.length > 0 && (
+            <div className="flex items-center gap-2">
+              <Button
+                variant="transparent"
+                size="small"
+                disabled={isExecuting}
+                onClick={() => setSelected(new Set(entries.map((entry) => entry.relPath)))}
+              >
+                Select all
+              </Button>
+              <Button variant="transparent" size="small" disabled={isExecuting} onClick={() => setSelected(new Set())}>
+                Clear
+              </Button>
+              <Text variant="small" color="tertiary">
+                {selected.size} of {entries.length} selected
+              </Text>
+            </div>
+          )}
 
           {entries && !isStale && keptLocal > 0 && (
             <Text variant="small" color="secondary" role="note">
@@ -303,6 +352,19 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
                     key={entry.relPath}
                     className="flex items-center gap-2 px-3 py-1.5 border-b border-separator last:border-b-0"
                   >
+                    <Checkbox
+                      checked={selected.has(entry.relPath)}
+                      disabled={isExecuting}
+                      aria-label={`Select ${entry.relPath}`}
+                      onCheckedChange={(checked) =>
+                        setSelected((prev) => {
+                          const next = new Set(prev);
+                          if (checked === true) next.add(entry.relPath);
+                          else next.delete(entry.relPath);
+                          return next;
+                        })
+                      }
+                    />
                     <span className={cn("shrink-0", meta.color)}>{meta.icon}</span>
                     <Text variant="small" className={cn("shrink-0 w-24", meta.color)}>
                       {meta.label}
@@ -371,6 +433,18 @@ export function SyncDialog({ open, onOpenChange, sessionId, localRoot, remoteRoo
           )}
         </div>
       </PaneDialog>
+
+      <AlertDialog
+        open={confirmOverwrite}
+        onOpenChange={setConfirmOverwrite}
+        title={overwriteCount === 1 ? "Replace or delete 1 item?" : `Replace or delete ${overwriteCount} items?`}
+        description={
+          "Review is complete, but selected operations may replace or delete existing files. Nothing is changed unless you confirm."
+        }
+        confirmLabel="Confirm Sync"
+        confirmVariant="destructive"
+        onConfirm={() => void handleConfirm()}
+      />
 
       {diffEntry && (
         <React.Suspense fallback={null}>

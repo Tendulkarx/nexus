@@ -9,6 +9,7 @@ import { TransferCanceledError, type BaseSession } from "./sessions/base-session
 import { CANCELED_MESSAGE, TransferManager, type TransferManagerDeps } from "./transfer-manager.js";
 
 import { IPC } from "../../renderer/shared/ipc-contract.js";
+import type { TransferFileStamp } from "@shared/ipc-contract";
 
 interface Pending {
   path: string;
@@ -29,7 +30,7 @@ function fakeSession(protocol: "sftp" | "ftp" = "sftp") {
     });
   const session = {
     info: { sessionId: "s1", protocol },
-    stat: async () => null,
+    stat: vi.fn<() => Promise<TransferFileStamp | null>>(async () => null),
     upload: vi.fn((_local: string, remote: string, onProgress: Pending["onProgress"], signal: AbortSignal) =>
       run(remote, onProgress, signal),
     ),
@@ -144,6 +145,19 @@ describe("TransferManager", () => {
       message: "No active session: s1",
     });
     expect(manager.getActiveSummary()).toMatchObject({ count: 0 });
+  });
+
+  it("a strict first attempt never replaces a destination that was not verified", async () => {
+    const { manager, fake, deps } = setup();
+    deps.stampLocal = vi.fn().mockResolvedValue({ size: 3, mtime: 10, isDir: false });
+    fake.raw.stat.mockResolvedValue({ size: 4, mtime: 11, isDir: false });
+    const { done } = manager.startTracked("upload", "s1", "/l/a", "/r/a", {
+      strict: true,
+      expectedDestination: null,
+    });
+
+    await expect(done).resolves.toMatchObject({ ok: false, stale: true, conflict: "destination-exists" });
+    expect(fake.raw.upload).not.toHaveBeenCalled();
   });
 
   it("reports aggregate progress and notifies change listeners", async () => {

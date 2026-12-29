@@ -15,8 +15,8 @@
  * cancelled, or stopped by a conflict) is parked here so it can be retried,
  * on another session to the same server if need be. Parked and pending ones,
  * except cancelled, are journalled (transfer-journal.ts) and come back as
- * "paused" after a restart. No protocol here resumes part-way: a retry copies
- * the file again from the start.
+ * "paused" after a restart. A retry resumes only after checking a full-source
+ * fingerprint and the bytes already staged for that transfer.
  *
  * Every attempt looks at the destination before copying and again right before
  * replacing it, and stops as a conflict if something appeared or changed there.
@@ -26,8 +26,8 @@
  * conflict if anything differs or can't be told.
  *
  * An upload's source is noted when it's queued and compared at the same two points, so a file edited while it waited
- * or was being sent isn't uploaded as the one that was picked. A download's source is compared before it replaces
- * something; into an empty place it isn't, so a log that keeps growing can still be fetched.
+ * or was being sent isn't uploaded as the one that was picked. Persistent transfers also fingerprint the whole source
+ * and check the staged result, so a changing download can fail even when the destination is empty.
  */
 import { randomUUID } from "crypto";
 import * as fsp from "fs/promises";
@@ -40,6 +40,7 @@ import { emitToRenderer } from "./ipc-emitter.js";
 import { notify } from "./notification-service.js";
 import { sessionManager } from "./session-manager.js";
 import { TransferCanceledError, type BaseSession, type BeforeReplace } from "./sessions/base-session.js";
+import type { TransferResumeContext } from "./sessions/transfer-resume.js";
 import {
   ReviewUnverifiedError,
   TransferConflictError,
@@ -115,6 +116,8 @@ export interface StartOptions {
   reviewed?: ReviewedFiles;
   /** False keeps it out of the journal, so it isn't restored after a restart. */
   persist?: boolean;
+  /** Refuse any destination that wasn't explicitly verified, including on a first attempt. */
+  strict?: boolean;
 }
 
 /** Aggregate over every queued and running transfer (Dock badge / progress bar). */
@@ -181,6 +184,9 @@ interface Job {
   unverifiedOk: boolean;
   /** What the user approved, for the first attempt only: a retry follows the ordinary rules. */
   reviewed: ReviewedFiles | null;
+  resumeFingerprint?: string;
+  resumeToken?: string;
+  resumeStagedPath?: string;
   resolve: (result: TransferResult) => void;
 }
 
@@ -269,9 +275,11 @@ export class TransferManager {
         ? { ...options.reviewed }
         : { source: options.expectedSource, destination: options.expectedDestination },
       sourceNoted: Promise.resolve(),
-      strict: options.reviewed !== undefined,
+      strict: options.strict ?? options.reviewed !== undefined,
       unverifiedOk: false,
       reviewed: options.reviewed ?? null,
+      resumeFingerprint: undefined,
+      resumeToken: undefined,
       resolve,
     };
     if (direction === "upload" && !job.expected.source && !options.reviewed) job.sourceNoted = this.noteSource(job);
@@ -359,6 +367,9 @@ export class TransferManager {
       total: entry.size,
       message: entry.message ?? RESTORED_MESSAGE,
       expected: entry.expected,
+      resumeFingerprint: entry.resumeFingerprint,
+      resumeToken: entry.resumeToken,
+      resumeStagedPath: entry.resumeStagedPath,
       sourceNoted: Promise.resolve(),
       strict: true,
       unverifiedOk: false,
@@ -393,6 +404,9 @@ export class TransferManager {
         groupName: job.groupName,
         origin: job.origin,
         expected: job.expected,
+        resumeFingerprint: job.resumeFingerprint,
+        resumeToken: job.resumeToken,
+        resumeStagedPath: job.resumeStagedPath,
         message: job.message ?? job.pauseMessage ?? undefined,
       }));
   }
@@ -419,6 +433,11 @@ export class TransferManager {
       try {
         if (!job) throw new Error("This transfer is no longer in the list. Start it again.");
         this.checkServer(job, sessionId, origin);
+        if (resolution === "keepBoth" && job.conflict && job.resumeToken) {
+          throw new Error(
+            "This transfer may have a retained partial. Leave it listed and start a separate transfer for the other name.",
+          );
+        }
         const renamed =
           resolution === "keepBoth" && job.conflict ? await this.freeTarget(job, session, takenNames) : null;
         if (this.parked.get(transferId) !== job) continue; // retried or dismissed meanwhile
@@ -450,6 +469,9 @@ export class TransferManager {
   ): void {
     const { conflict } = job;
     if (conflict && resolution) {
+      if (conflict.reason === "source-changed") {
+        job.resumeFingerprint = undefined;
+      }
       // The answer covers the files as they were reported, nothing newer.
       if (conflict.source) job.expected.source = conflict.source;
       if (renamed !== null) {
@@ -601,11 +623,29 @@ export class TransferManager {
       if (signal.aborted) throw new TransferCanceledError();
       // Inside the try: a session that vanished while this waited becomes a transfer:error, not an unhandled rejection.
       const session = this.deps.getSession(job.sessionId);
-      const beforeReplace = await this.prepare(job, session);
+      const { beforeReplace, source, destination } = await this.prepare(job, session);
+      const resume: TransferResumeContext | undefined = job.persist
+        ? {
+            transferId: job.id,
+            fingerprint: job.resumeFingerprint,
+            token: job.resumeToken,
+            stagedPath: job.resumeStagedPath,
+            sourceStamp: source,
+            destinationStamp: destination,
+            save: async (fingerprint, token, stagedPath) => {
+              await this.restore();
+              job.resumeFingerprint = fingerprint;
+              job.resumeToken = token;
+              job.resumeStagedPath = stagedPath;
+              this.deps.journal.schedule(() => this.unfinished(), true);
+              await this.deps.journal.flush();
+            },
+          }
+        : undefined;
       if (direction === "upload") {
-        await session.upload(localPath, remotePath, onProgress, signal, beforeReplace);
+        await session.upload(localPath, remotePath, onProgress, signal, beforeReplace, resume);
       } else {
-        await session.download(remotePath, localPath, onProgress, signal, beforeReplace);
+        await session.download(remotePath, localPath, onProgress, signal, beforeReplace, resume);
       }
     } catch (err) {
       this.stopped(job, err, name);
@@ -689,7 +729,14 @@ export class TransferManager {
    * Looks at both ends before copying: stops on a conflict, otherwise notes what's there for the next attempt.
    * Returns the check to repeat right before the destination is replaced, since the copy itself can take hours.
    */
-  private async prepare(job: Job, session: BaseSession): Promise<BeforeReplace> {
+  private async prepare(
+    job: Job,
+    session: BaseSession,
+  ): Promise<{
+    beforeReplace: BeforeReplace;
+    source: TransferFileStamp | null;
+    destination: TransferFileStamp | null;
+  }> {
     const { signal } = job.controller;
     await untilAborted(job.sourceNoted, signal);
     const { strict, expected } = job;
@@ -711,10 +758,7 @@ export class TransferManager {
     const lookDestination = upload ? lookRemote : lookLocal;
     const lookSource = upload ? lookLocal : lookRemote;
 
-    const [source, destination] = await untilAborted(
-      Promise.all([lookSource(), lookDestination()]),
-      signal,
-    );
+    const [source, destination] = await untilAborted(Promise.all([lookSource(), lookDestination()]), signal);
     if (reviewed) assertReviewed(reviewed, source, destination);
     if (strict && source.kind === "absent") {
       throw new Error(`The source no longer exists: ${upload ? job.localPath : job.remotePath}`);
@@ -737,7 +781,7 @@ export class TransferManager {
     job.strict = true;
     if (source.kind === "present" && job.total === 0) job.total = source.stamp.size;
     this.save(true);
-    return async () => {
+    const beforeReplace: BeforeReplace = async () => {
       if (reviewed) {
         // The source too: it may have changed while it was being copied.
         const [from, to] = await untilAborted(Promise.all([lookSource(), lookDestination()]), signal);
@@ -762,6 +806,7 @@ export class TransferManager {
       }
       return now.kind === "absent" ? "absent" : undefined;
     };
+    return { beforeReplace, source: stampOf(source), destination: stampOf(destination) };
   }
 
   /** Cancels a queued transfer (it never starts) or aborts a running one. Unknown ids are ignored. */

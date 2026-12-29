@@ -13,8 +13,8 @@
  * and a transfer cancelled while still queued never runs.
  *
  * Transfers are atomic like SFTP's (see sftp-transfer.ts): downloads go to
- * "<dest>.nexus-part" and are renamed on success; uploads go to
- * ".<name>.nexus-part" beside the target and are renamed over it (RNFR/RNTO),
+ * a private part beside the destination and are renamed on success; uploads go
+ * to a private part beside the target and are renamed over it (RNFR/RNTO),
  * swapping via a backup on servers that won't rename onto an existing file.
  */
 import * as fsp from "fs/promises";
@@ -29,8 +29,17 @@ import {
   type BeforeReplace,
   type BeforeSave,
   type ProgressCallback,
+  type TransferResumeContext,
 } from "./base-session.js";
 import { PART_SUFFIX, uploadBackupPath, uploadTempPath } from "./sftp-transfer.js";
+import {
+  hashFile,
+  hashToWritable,
+  localResumePartPath,
+  PartialNeedsReviewError,
+  registerResume,
+  remoteResumePartPath,
+} from "./transfer-resume.js";
 import { logger } from "../../logger.js";
 import { Mutex } from "../concurrency.js";
 import { TransferConflictError } from "../transfer-checks.js";
@@ -39,6 +48,10 @@ import type { ConnectionProfile } from "@shared/ipc-contract";
 import type { DirListing, FsEntry, SessionInfo, TransferFileStamp } from "@shared/ipc-contract";
 
 const canceled = () => new TransferCanceledError();
+const unsupportedRestart = (err: unknown): boolean =>
+  /\b(?:500|501|502|504)\b|not implemented|unsupported|not supported/i.test(
+    err instanceof Error ? err.message : String(err),
+  );
 
 /** "rwx" bitmasks from a Unix listing → "755", for SITE CHMOD. */
 export function permissionsToOctal(p: FileInfo["permissions"]): string | null {
@@ -80,11 +93,7 @@ export class FtpSession extends BaseSession {
     this.info = info;
   }
 
-  static async connect(
-    sessionId: string,
-    profile: ConnectionProfile,
-    secret: string | null,
-  ): Promise<FtpSession> {
+  static async connect(sessionId: string, profile: ConnectionProfile, secret: string | null): Promise<FtpSession> {
     const access: AccessOptions = {
       host: profile.host,
       port: profile.port || 21,
@@ -251,9 +260,10 @@ export class FtpSession extends BaseSession {
     onProgress: ProgressCallback,
     signal: AbortSignal,
     beforeReplace?: BeforeReplace,
+    resume?: TransferResumeContext,
   ): Promise<void> {
     const total = (await fsp.stat(localPath)).size;
-    await this.atomicUpload(localPath, remotePath, (bytes) => onProgress(bytes, total), signal, beforeReplace);
+    await this.atomicUpload(localPath, remotePath, (bytes) => onProgress(bytes, total), signal, beforeReplace, resume);
   }
 
   async download(
@@ -262,8 +272,10 @@ export class FtpSession extends BaseSession {
     onProgress: ProgressCallback,
     signal: AbortSignal,
     beforeReplace?: BeforeReplace,
+    resume?: TransferResumeContext,
   ): Promise<void> {
-    const part = localPath + PART_SUFFIX;
+    let part = localPath + PART_SUFFIX;
+    let fingerprint: string | null = null;
     try {
       await this.withTransferClient(signal, async (client) => {
         let total = 0;
@@ -272,14 +284,62 @@ export class FtpSession extends BaseSession {
         } catch {
           // Server may not support SIZE — progress will report against 0 total.
         }
-        client.trackProgress((info) => onProgress(info.bytes, total));
-        await client.downloadTo(part, remotePath);
+        if (resume) {
+          total ||= resume.sourceStamp?.size ?? 0;
+          const currentFingerprint = await hashToWritable((sink) => client.downloadTo(sink, remotePath));
+          const state = await registerResume(resume, currentFingerprint, "local", (token) =>
+            localResumePartPath(localPath, token),
+          );
+          fingerprint = currentFingerprint;
+          part = localResumePartPath(localPath, state.token);
+          let partialSize: number | null = null;
+          try {
+            const partial = await fsp.lstat(part);
+            partialSize = partial.isFile() ? partial.size : -1;
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+              throw new PartialNeedsReviewError("local", part, "The partial could not be inspected.");
+            }
+          }
+          if (partialSize === null && state.needsSave) await resume.save(currentFingerprint, state.token, part);
+          let offset = 0;
+          if (state.previouslyRecorded && partialSize !== null && partialSize > 0 && partialSize <= total) {
+            try {
+              const [sourcePrefix, localPrefix] = await Promise.all([
+                hashToWritable((sink) => client.downloadTo(sink, remotePath), partialSize),
+                hashFile(part, 0, undefined, signal),
+              ]);
+              if (sourcePrefix === localPrefix) offset = partialSize;
+            } catch {
+              if (signal.aborted) throw canceled();
+              throw new PartialNeedsReviewError("local", part, "The partial could not be verified.");
+            }
+          }
+          if (partialSize !== null && offset === 0) {
+            throw new PartialNeedsReviewError("local", part, "The existing partial could not be safely resumed.");
+          }
+          client.trackProgress((info) => onProgress(offset + info.bytes, total));
+          if (offset === 0 || offset < total) {
+            try {
+              await client.downloadTo(part, remotePath, offset);
+            } catch (err) {
+              if (offset === 0 || !unsupportedRestart(err)) throw err;
+              throw new PartialNeedsReviewError("local", part, "The FTP server refused to resume this download.");
+            }
+          } else onProgress(total, total);
+        } else {
+          client.trackProgress((info) => onProgress(info.bytes, total));
+          await client.downloadTo(part, remotePath);
+        }
       });
+      if (fingerprint && (await hashFile(part, 0, undefined, signal)) !== fingerprint) {
+        throw new Error("The staged download did not match the source; nothing was replaced.");
+      }
       await beforeReplace?.();
       if (signal.aborted) throw canceled();
       await fsp.rename(part, localPath);
     } catch (err) {
-      await fsp.rm(part, { force: true }).catch(() => undefined);
+      if (!resume) await fsp.rm(part, { force: true }).catch(() => undefined);
       throw err;
     }
   }
@@ -333,16 +393,70 @@ export class FtpSession extends BaseSession {
     signal: AbortSignal,
     /** Gets the transfer client held here. Transfers' own checks use the browse client, so neither can deadlock. */
     beforeReplace?: (client: Client) => Promise<"absent" | void>,
+    resume?: TransferResumeContext,
   ): Promise<void> {
-    const temp = uploadTempPath(remotePath);
+    let temp = uploadTempPath(remotePath);
     const state = { tempMayExist: false };
     try {
       await this.withTransferClient(signal, async (client) => {
         const mode = await this.existingMode(client, remotePath);
-        client.trackProgress((info) => onBytes(info.bytes));
+        const total = (await fsp.stat(localPath)).size;
+        let offset = 0;
+        let fingerprint: string | null = null;
+        if (resume) {
+          fingerprint = await hashFile(localPath, 0, undefined, signal);
+          const recorded = await registerResume(resume, fingerprint, "remote", (token) =>
+            remoteResumePartPath(remotePath, token),
+          );
+          temp = remoteResumePartPath(remotePath, recorded.token);
+          let partialSize: number | null = null;
+          try {
+            const entries = await this.withBrowseClient((browse) => browse.list(posix.dirname(temp)));
+            const knownFile = entries.find(
+              (entry) => entry.name === posix.basename(temp) && entry.type === FileType.File,
+            );
+            if (knownFile) {
+              const partial = await this.stat(temp);
+              partialSize = partial && !partial.isDir ? partial.size : -1;
+            } else {
+              const found = await this.stat(temp);
+              partialSize = found === null ? null : -1;
+            }
+          } catch {
+            partialSize = -1;
+          }
+          if (partialSize === null && recorded.needsSave) await resume.save(fingerprint, recorded.token, temp);
+          if (recorded.previouslyRecorded && partialSize !== null && partialSize > 0 && partialSize <= total) {
+            try {
+              const [sourcePrefix, remotePrefix] = await Promise.all([
+                hashFile(localPath, 0, partialSize - 1, signal),
+                hashToWritable((sink) => client.downloadTo(sink, temp)),
+              ]);
+              if (sourcePrefix === remotePrefix) offset = partialSize;
+            } catch {
+              offset = 0;
+            }
+          }
+          if (partialSize !== null && offset === 0) {
+            throw new PartialNeedsReviewError("remote", temp, "The partial could not be safely verified or resumed.");
+          }
+        }
+        client.trackProgress((info) => onBytes(offset + info.bytes));
         state.tempMayExist = true;
-        await client.uploadFrom(localPath, temp);
+        if (offset > 0) {
+          try {
+            await client.appendFrom(localPath, temp, { localStart: offset });
+          } catch (err) {
+            if (!resume || !fingerprint || !unsupportedRestart(err)) throw err;
+            throw new PartialNeedsReviewError("remote", temp, "The FTP server refused to resume this upload.");
+          }
+        } else {
+          await client.uploadFrom(localPath, temp);
+        }
         client.trackProgress();
+        if (fingerprint && (await hashToWritable((sink) => client.downloadTo(sink, temp))) !== fingerprint) {
+          throw new Error("The staged upload did not match the source; nothing was replaced.");
+        }
         if (mode) await client.sendIgnoringError(`SITE CHMOD ${mode} ${temp}`);
         // Last, so as little as possible can happen between the check and the rename.
         const found = await beforeReplace?.(client);
@@ -354,7 +468,7 @@ export class FtpSession extends BaseSession {
         state.tempMayExist = false;
       });
     } catch (err) {
-      if (state.tempMayExist) await this.removeQuietly(temp);
+      if (state.tempMayExist && !resume) await this.removeQuietly(temp);
       throw err;
     }
   }

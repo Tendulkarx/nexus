@@ -20,6 +20,7 @@ import {
   parseExpectedDestination,
   parseFolderRequest,
   parseRetryRequest,
+  parseTransferScheduleCreateRequest,
 } from "../handlers/transfers.js";
 
 import { IPC } from "../../renderer/shared/ipc-contract.js";
@@ -347,6 +348,18 @@ describe("transfer handler payload parsing", () => {
     expect(parseRetryRequest(request)).toEqual(request);
     expect(() => parseRetryRequest({ ...request, resolution: "overwrite" })).toThrow(/resolution/);
     expect(() => parseRetryRequest({ ...request, transferIds: [1] })).toThrow(/transferIds/);
+  });
+
+  it("validates scheduled transfer requests at the IPC boundary", () => {
+    const request = {
+      profileId: "profile",
+      direction: "upload",
+      localPath: "/tmp/file",
+      remotePath: "/remote/file",
+      runAt: 123,
+    };
+    expect(parseTransferScheduleCreateRequest(request)).toEqual(request);
+    expect(() => parseTransferScheduleCreateRequest({ ...request, direction: "copy" })).toThrow(/direction/);
   });
 
   it("validates transfer:checkConflicts", () => {
