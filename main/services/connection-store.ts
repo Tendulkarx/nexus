@@ -278,10 +278,20 @@ export class ConnectionStore {
 
   async deleteFolder(id: string): Promise<void> {
     const data = await this.data();
+    const deleted = data.folders.find((f) => f.id === id);
+    if (!deleted) return;
     data.folders = data.folders.filter((f) => f.id !== id);
-    // Orphan any profiles that lived in the deleted folder.
     for (const profile of data.profiles) {
-      if (profile.folderId === id) profile.folderId = null;
+      if (profile.folderId === id) {
+        profile.folderId = null;
+        profile.updatedAt = Math.max(Date.now(), (profile.updatedAt ?? 0) + 1);
+      }
+    }
+    for (const folder of data.folders) {
+      if (folder.parentId === id) {
+        folder.parentId = deleted.parentId === folder.id ? null : (deleted.parentId ?? null);
+        folder.updatedAt = Math.max(Date.now(), (folder.updatedAt ?? 0) + 1);
+      }
     }
     await this.store.save(data);
   }

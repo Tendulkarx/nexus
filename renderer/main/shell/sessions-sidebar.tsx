@@ -1,22 +1,13 @@
 /**
  * Sessions view of the shell sidebar: saved connections grouped by folder.
- * Clicking a profile with an open session switches to its tab; otherwise it
- * asks ConnectionManagerView (always mounted by AppShell) to connect it, so
- * the password prompt and error handling stay in one place.
+ * Double-clicking a profile with an open session switches to its tab;
+ * otherwise ConnectionManagerView handles the connect flow.
  */
 import * as React from "react";
 import { useQuery } from "@tanstack/react-query";
-import {
-  PlusIcon,
-  ChevronRightIcon,
-  LayoutGridIcon,
-  SquareTerminalIcon,
-  RotateCwIcon,
-  BookmarkIcon,
-  Trash2Icon,
-} from "lucide-react";
+import { PlusIcon, LayoutGridIcon, SquareTerminalIcon, RotateCwIcon, BookmarkIcon, Trash2Icon } from "lucide-react";
 import { cn } from "@renderer/lib/cn";
-import { AlertDialog, Button, Dialog, Input, ProtocolBadge, focusRing, toast } from "@renderer/lib/ui";
+import { AlertDialog, Button, Dialog, Input, focusRing, toast } from "@renderer/lib/ui";
 import { errorMessage } from "@shared/error-message";
 import { ipc } from "@renderer/lib/ipc";
 import { openLocalShell } from "@renderer/lib/local-shell";
@@ -24,8 +15,7 @@ import { getSession } from "@renderer/lib/sessions";
 import { getOpenSessions, useOpenSessions, setActiveView } from "@renderer/lib/open-sessions-store";
 import { isSessionLive } from "@renderer/lib/session-status";
 import { NEW_CONNECTION_EVENT, CONNECT_PROFILE_EVENT, type ConnectProfileEventDetail } from "@renderer/lib/menu-events";
-import { groupProfiles } from "./group-profiles";
-import { SessionDot } from "./session-dot";
+import { ConnectionGroups } from "./connection-groups";
 import { usePreferences } from "@renderer/lib/preferences";
 import { formatAccelerator } from "@shared/shortcuts";
 import { connectProfile as connectSavedProfile } from "@renderer/connection-manager/connect-store";
@@ -50,7 +40,6 @@ function newConnection() {
 
 export function SessionsSidebar() {
   const [filter, setFilter] = React.useState("");
-  const [collapsedGroups, setCollapsedGroups] = React.useState<Set<string>>(new Set());
   const [saveOpen, setSaveOpen] = React.useState(false);
   const [workspaceName, setWorkspaceName] = React.useState("");
   const [deleteWorkspaceId, setDeleteWorkspaceId] = React.useState<string | null>(null);
@@ -67,20 +56,12 @@ export function SessionsSidebar() {
   });
 
   const { profiles = [], folders = [] } = connectionsQuery.data ?? {};
-  const groups = groupProfiles(profiles, folders, filter);
 
   // profileId → the first open sessionId for it (a profile can be opened twice).
   const openByProfile = new Map<string, string>();
   for (const sessionId of order) {
     const profileId = getSession(sessionId)?.profileId;
     if (profileId && !openByProfile.has(profileId)) openByProfile.set(profileId, sessionId);
-  }
-
-  function toggleGroup(key: string) {
-    const next = new Set(collapsedGroups);
-    if (next.has(key)) next.delete(key);
-    else next.add(key);
-    setCollapsedGroups(next);
   }
 
   async function saveWorkspace() {
@@ -259,58 +240,15 @@ export function SessionsSidebar() {
               Try Again
             </Button>
           </div>
-        ) : groups.length === 0 ? (
-          <p className="px-2 py-6 text-center text-xs text-secondary">
-            {profiles.length === 0 ? "No saved connections yet." : "No sessions match that filter."}
-          </p>
         ) : (
-          groups.map((group) => {
-            const isCollapsed = collapsedGroups.has(group.key);
-            return (
-              <div key={group.key} className="mb-2">
-                <button
-                  type="button"
-                  aria-expanded={!isCollapsed}
-                  onClick={() => toggleGroup(group.key)}
-                  className={cn(
-                    "flex w-full items-center gap-1 rounded-medium px-1.5 py-1 text-xs font-semibold text-secondary hover:text-primary",
-                    focusRing,
-                  )}
-                >
-                  <ChevronRightIcon className={cn("size-3 transition-transform", !isCollapsed && "rotate-90")} />
-                  <span className="flex-1 truncate text-left">{group.name}</span>
-                  <span className="font-normal text-tertiary">{group.profiles.length}</span>
-                </button>
-                {!isCollapsed &&
-                  group.profiles.map((profile) => {
-                    const openSessionId = openByProfile.get(profile.id);
-                    const selected = openSessionId !== undefined && openSessionId === active;
-                    return (
-                      <button
-                        key={profile.id}
-                        type="button"
-                        onClick={() => (openSessionId ? setActiveView(openSessionId) : connectProfile(profile.id))}
-                        title={`${profile.username}@${profile.host}:${profile.port}`}
-                        className={cn(
-                          "flex w-full items-center gap-2 rounded-medium px-2 py-1.5 text-sm text-left transition-colors",
-                          focusRing,
-                          selected ? "bg-control text-primary" : "text-primary hover:bg-control-subtle",
-                        )}
-                      >
-                        {openSessionId ? (
-                          <SessionDot sessionId={openSessionId} className="size-2" />
-                        ) : (
-                          <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-quaternary" />
-                        )}
-                        <span className="flex-1 min-w-0 truncate">{profile.name}</span>
-                        {openSessionId && <span className="text-[11px] text-secondary">Open</span>}
-                        <ProtocolBadge protocol={profile.protocol} size="small" hideIcon />
-                      </button>
-                    );
-                  })}
-              </div>
-            );
-          })
+          <ConnectionGroups
+            profiles={profiles}
+            folders={folders}
+            filter={filter}
+            openByProfile={openByProfile}
+            active={active}
+            onConnect={connectProfile}
+          />
         )}
       </div>
 

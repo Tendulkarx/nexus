@@ -287,6 +287,74 @@ body:has([data-vibrant-sidebar]) {
   }
 }
 
+.connection-card {
+  border-color: color-mix(in srgb, var(--fg) 14%, transparent);
+  background: var(--bg-secondary);
+}
+.connection-card,
+.selectable-card {
+  transition:
+    background-color 160ms ease,
+    border-color 160ms ease,
+    box-shadow 160ms ease;
+}
+.connection-card[data-selected="true"],
+.selectable-card[data-selected="true"] {
+  border-color: color-mix(in srgb, var(--theme-accent) 55%, transparent);
+  background: color-mix(in srgb, var(--theme-accent) 6%, var(--bg-secondary));
+}
+.selectable-row {
+  transition: background-color 160ms ease;
+}
+.selectable-row::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 1px solid transparent;
+  border-radius: inherit;
+  pointer-events: none;
+  transition:
+    border-color 160ms ease,
+    box-shadow 160ms ease;
+}
+.selectable-row[data-selected="true"] {
+  background-color: color-mix(in srgb, var(--theme-accent) 10%, transparent);
+}
+.selectable-row[data-selected="true"]::after {
+  border-color: color-mix(in srgb, var(--theme-accent) 35%, transparent);
+}
+.selectable-row[data-selection-focused="true"][data-selected="true"] {
+  background-color: color-mix(in srgb, var(--theme-accent) 20%, transparent);
+}
+@media (hover: hover) {
+  .connection-card:hover,
+  .selectable-card:hover {
+    z-index: 1;
+    border-color: color-mix(in srgb, var(--theme-accent) 65%, transparent);
+  }
+  .connection-card:hover,
+  .selectable-card:hover:not(:focus-visible) {
+    box-shadow: 0 6px 24px color-mix(in srgb, var(--theme-accent) 18%, transparent);
+  }
+  .selectable-row:hover::after {
+    border-color: color-mix(in srgb, var(--theme-accent) 55%, transparent);
+    box-shadow:
+      inset 0 0 10px color-mix(in srgb, var(--theme-accent) 9%, transparent),
+      0 3px 12px color-mix(in srgb, var(--theme-accent) 12%, transparent);
+  }
+  .selectable-row-dense:hover::after {
+    box-shadow: inset 0 0 10px color-mix(in srgb, var(--theme-accent) 9%, transparent);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .connection-card,
+  .selectable-card,
+  .selectable-row,
+  .selectable-row::after {
+    transition: none;
+  }
+}
+
 /* Native window dragging (traffic-light-safe title bars). Toolbar sets
    `.drag-region`; interactive children inside it opt back out via `.no-drag`. */
 .drag-region {

@@ -16,7 +16,7 @@ import { PortForwardPanel } from "@renderer/workspace/port-forwards/port-forward
 import { getSession } from "@renderer/lib/sessions";
 import { useOpenSessions } from "@renderer/lib/open-sessions-store";
 import type { SessionInfo } from "@shared/ipc-contract";
-import { openTool, TOOL_IDS, TOOL_INFO } from "@renderer/tools/tool-tabs";
+import { openTool, parseToolTab, TOOL_IDS, TOOL_INFO } from "@renderer/tools/tool-tabs";
 import { TOOL_ICONS } from "@renderer/tools/tool-view";
 
 function useActiveSession(): SessionInfo | undefined {
@@ -91,6 +91,8 @@ export function FilesSidebar() {
 }
 
 export function ToolsSidebar() {
+  const { active } = useOpenSessions();
+  const activeTool = parseToolTab(active);
   return (
     <div className="flex flex-col gap-1 px-1.5 pb-2">
       {TOOL_IDS.map((id) => {
@@ -100,7 +102,12 @@ export function ToolsSidebar() {
             key={id}
             type="button"
             onClick={() => openTool(id)}
-            className={cn("flex items-start gap-2.5 rounded-medium px-2 py-2 text-left hover:bg-control-subtle", focusRing)}
+            aria-current={activeTool === id ? "page" : undefined}
+            data-selected={activeTool === id}
+            className={cn(
+              "selectable-row relative flex items-start gap-2.5 rounded-medium px-2 py-2 text-left",
+              focusRing,
+            )}
           >
             <Icon className="mt-0.5 size-4 shrink-0 text-secondary" aria-hidden="true" />
             <span className="flex flex-col">

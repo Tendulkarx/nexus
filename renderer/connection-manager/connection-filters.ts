@@ -8,7 +8,12 @@ import { matchesTagFilter } from "./tag-filter";
 
 /** One entry of the Show menu. */
 export type ShowItem =
-  { kind: "all" } | { kind: "recent" } | { kind: "folder"; folder: Folder } | { kind: "protocol"; protocol: Protocol };
+  | { kind: "all" }
+  | { kind: "recent" }
+  | { kind: "favorites" }
+  | { kind: "ungrouped" }
+  | { kind: "folder"; folder: Folder }
+  | { kind: "protocol"; protocol: Protocol };
 
 export const SHOW_ALL: ShowItem = { kind: "all" };
 
@@ -18,6 +23,10 @@ export function showItemKey(item: ShowItem): string {
       return "all";
     case "recent":
       return "recent";
+    case "favorites":
+      return "favorites";
+    case "ungrouped":
+      return "ungrouped";
     case "folder":
       return `folder:${item.folder.id}`;
     case "protocol":
@@ -31,6 +40,10 @@ export function showItemTitle(item: ShowItem): string {
       return "All Connections";
     case "recent":
       return "Recent";
+    case "favorites":
+      return "Favorites";
+    case "ungrouped":
+      return "Ungrouped";
     case "folder":
       return item.folder.name;
     case "protocol":
@@ -38,12 +51,21 @@ export function showItemTitle(item: ShowItem): string {
   }
 }
 
-export function matchesShowItem(profile: ConnectionProfileDTO, item: ShowItem): boolean {
+export function matchesShowItem(
+  profile: ConnectionProfileDTO,
+  item: ShowItem,
+  favorites: readonly string[] = [],
+  folderIds: ReadonlySet<string> = new Set(),
+): boolean {
   switch (item.kind) {
     case "all":
       return true;
     case "recent":
       return profile.lastConnectedAt != null;
+    case "favorites":
+      return favorites.includes(profile.id);
+    case "ungrouped":
+      return !profile.folderId || !folderIds.has(profile.folderId);
     case "folder":
       return profile.folderId === item.folder.id;
     case "protocol":
@@ -55,8 +77,10 @@ export function matchesShowItem(profile: ConnectionProfileDTO, item: ShowItem): 
 export function showItems(profiles: ConnectionProfileDTO[], folders: Folder[]): ShowItem[] {
   return [
     SHOW_ALL,
-    ...(profiles.some((p) => p.lastConnectedAt != null) ? [{ kind: "recent" } as const] : []),
+    { kind: "favorites" },
+    { kind: "recent" },
     ...folders.map((folder): ShowItem => ({ kind: "folder", folder })),
+    { kind: "ungrouped" },
     ...PROTOCOL_ORDER.filter((protocol) => profiles.some((p) => p.protocol === protocol)).map((protocol): ShowItem => ({
       kind: "protocol",
       protocol,
@@ -73,14 +97,21 @@ export interface ConnectionFilters {
 export function matchesSearch(profile: ConnectionProfileDTO, search: string): boolean {
   const q = search.trim().toLowerCase();
   if (!q) return true;
-  return [profile.name, profile.host, profile.username].some((v) => v.toLowerCase().includes(q));
+  return [profile.name, profile.host, profile.username, ...profile.tags].some((v) => v.toLowerCase().includes(q));
 }
 
 /** Profiles passing every filter; Recent is sorted newest first. */
-export function filterProfiles(profiles: ConnectionProfileDTO[], filters: ConnectionFilters): ConnectionProfileDTO[] {
+export function filterProfiles(
+  profiles: ConnectionProfileDTO[],
+  filters: ConnectionFilters,
+  favorites: readonly string[] = [],
+  folderIds: ReadonlySet<string> = new Set(),
+): ConnectionProfileDTO[] {
   const matching = profiles.filter(
     (p) =>
-      matchesSearch(p, filters.search) && matchesShowItem(p, filters.show) && matchesTagFilter(p.tags, filters.tags),
+      matchesSearch(p, filters.search) &&
+      matchesShowItem(p, filters.show, favorites, folderIds) &&
+      matchesTagFilter(p.tags, filters.tags),
   );
   return filters.show.kind === "recent"
     ? [...matching].sort((a, b) => (b.lastConnectedAt ?? 0) - (a.lastConnectedAt ?? 0))

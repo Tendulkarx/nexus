@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 
-import { groupProfiles } from "./group-profiles.js";
+import { groupProfiles, sidebarGroupProfiles } from "./group-profiles.js";
 import type { ConnectionProfileDTO, Folder } from "@shared/ipc-contract";
 
 function profile(overrides: Partial<ConnectionProfileDTO>): ConnectionProfileDTO {
@@ -40,6 +40,21 @@ describe("groupProfiles", () => {
       ["Network", ["router"]],
       ["Ungrouped", ["laptop"]],
     ]);
+  });
+
+  describe("sidebarGroupProfiles", () => {
+    it("shows filtered, sorted group members and keeps orphaned connections in Ungrouped", () => {
+      const profiles = [
+        profile({ name: "zeta", folderId: "f-lab", tags: ["Prod"] }),
+        profile({ name: "alpha", folderId: "f-lab", tags: ["prod"] }),
+        profile({ name: "other", folderId: "f-net", tags: ["prod"] }),
+        profile({ name: "orphan", folderId: "missing", tags: ["prod"] }),
+      ];
+      const ids = new Set(folders.map((folder) => folder.id));
+      expect(sidebarGroupProfiles(profiles, "f-lab", ids, "PROD").map((p) => p.name)).toEqual(["alpha", "zeta"]);
+      expect(sidebarGroupProfiles(profiles, null, ids, "").map((p) => p.name)).toEqual(["orphan"]);
+      expect(sidebarGroupProfiles(profiles, "f-lab", ids, "missing")).toEqual([]);
+    });
   });
 
   it("drops empty groups", () => {

@@ -2,7 +2,7 @@
  * The connection list's header: filter field, Show menu, count, grid/list
  * switch, New Connection and the More menu, then the tag chips.
  */
-import { LayoutGridIcon, ListIcon, MoreHorizontalIcon, PlusIcon, TagIcon } from "lucide-react";
+import { LayoutGridIcon, ListIcon, MoreHorizontalIcon, PanelRightIcon, PlusIcon, TagIcon } from "lucide-react";
 import {
   Button,
   Input,
@@ -24,7 +24,7 @@ interface ConnectionsToolbarProps {
   search: string;
   onSearchChange: (value: string) => void;
   show: ShowItem;
-  showOptions: { item: ShowItem; count: number }[];
+  showOptions: { item: ShowItem; count: number; label?: string }[];
   onShowChange: (item: ShowItem) => void;
   matchCount: number;
   viewMode: ViewMode;
@@ -35,6 +35,8 @@ interface ConnectionsToolbarProps {
   onClearTags: () => void;
   onNewConnection: () => void;
   onMoreActions: () => void;
+  detailsVisible: boolean;
+  onToggleDetails: () => void;
 }
 
 export function ConnectionsToolbar({
@@ -52,9 +54,11 @@ export function ConnectionsToolbar({
   onClearTags,
   onNewConnection,
   onMoreActions,
+  detailsVisible,
+  onToggleDetails,
 }: ConnectionsToolbarProps) {
   return (
-    <div className="flex flex-col gap-2 px-4 py-2.5 border-b border-separator">
+    <div className="flex flex-col gap-2 border-b border-separator bg-bg px-4 py-2.5">
       <div className="flex flex-wrap items-center gap-2">
         <Input
           size="small"
@@ -64,7 +68,7 @@ export function ConnectionsToolbar({
           aria-label="Filter connections"
           value={search}
           onChange={(e) => onSearchChange(e.target.value)}
-          className="w-48"
+          className="w-40 min-w-28 max-w-64 flex-1"
         />
         <Select
           value={showItemKey(show)}
@@ -73,31 +77,44 @@ export function ConnectionsToolbar({
             if (option) onShowChange(option.item);
           }}
         >
-          <SelectTrigger size="small" aria-label="Show" className="min-w-44">
+          <SelectTrigger size="small" aria-label="Show" className="w-40 min-w-0">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            {showOptions.map(({ item, count }) => (
+            {showOptions.map(({ item, count, label }) => (
               <SelectItem key={showItemKey(item)} value={showItemKey(item)}>
-                {`${item.kind === "folder" ? "Folder: " : ""}${showItemTitle(item)} (${count})`}
+                {`${item.kind === "folder" ? "Group: " : ""}${label ?? showItemTitle(item)} (${count})`}
               </SelectItem>
             ))}
           </SelectContent>
         </Select>
-        <Text variant="small" color="tertiary" className="shrink-0" aria-live="polite">
+        <div className="ml-auto flex items-center gap-1">
+          <SegmentedControl
+            aria-label="View"
+            size="small"
+            value={viewMode}
+            onValueChange={onViewModeChange}
+            options={[
+              { value: "grid", label: null, icon: LayoutGridIcon, "aria-label": "Grid view" },
+              { value: "list", label: null, icon: ListIcon, "aria-label": "List view" },
+            ]}
+          />
+          <Button
+            iconOnly
+            variant="transparent"
+            size="small"
+            onClick={onToggleDetails}
+            aria-label={detailsVisible ? "Hide details" : "Show details"}
+            aria-pressed={detailsVisible}
+          >
+            <PanelRightIcon className="size-3.5" />
+          </Button>
+        </div>
+      </div>
+      <div className="flex items-center gap-2">
+        <Text variant="small" color="tertiary" className="min-w-0 flex-1" aria-live="polite">
           {matchCount} connection{matchCount === 1 ? "" : "s"}
         </Text>
-        <div className="flex-1" />
-        <SegmentedControl
-          aria-label="View"
-          size="small"
-          value={viewMode}
-          onValueChange={onViewModeChange}
-          options={[
-            { value: "grid", label: null, icon: LayoutGridIcon, "aria-label": "Grid view" },
-            { value: "list", label: null, icon: ListIcon, "aria-label": "List view" },
-          ]}
-        />
         <Button variant="accent" size="small" onClick={onNewConnection}>
           <PlusIcon className="size-3.5 shrink-0" />
           New Connection

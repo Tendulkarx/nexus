@@ -1,5 +1,6 @@
 import { Text, Badge, Button, ProtocolBadge } from "@renderer/lib/ui";
-import { Loader2Icon, PlugIcon, MoreHorizontalIcon } from "lucide-react";
+import { Loader2Icon, PlugIcon, MoreHorizontalIcon, StarIcon } from "lucide-react";
+import { cn } from "@renderer/lib/cn";
 import type { ConnectionProfileDTO } from "@shared/ipc-contract";
 import { ReachabilityStatus, formatLastConnected } from "./connection-health";
 
@@ -10,71 +11,74 @@ interface ProfileRowProps {
   onEdit: () => void;
   onDuplicate: () => void;
   onDelete: () => void;
+  selected: boolean;
+  favorite: boolean;
+  onSelect: () => void;
+  onMenu: () => void;
 }
 
-export function ProfileRow({ profile, connecting, onConnect, onEdit, onDuplicate, onDelete }: ProfileRowProps) {
-  async function handleRowMenu() {
-    const CMD_EDIT = 1;
-    const CMD_DUPLICATE = 2;
-    const CMD_DELETE = 3;
-    const result = await window.nexusAPI.Menu.popup({
-      items: [
-        { label: "Edit…", commandId: CMD_EDIT },
-        { label: "Duplicate…", commandId: CMD_DUPLICATE },
-        { type: "separator" },
-        { label: "Delete…", commandId: CMD_DELETE },
-      ],
-    });
-    if (result.commandId === CMD_EDIT) onEdit();
-    else if (result.commandId === CMD_DUPLICATE) onDuplicate();
-    else if (result.commandId === CMD_DELETE) onDelete();
-  }
-
+export function ProfileRow({ profile, connecting, onConnect, selected, favorite, onSelect, onMenu }: ProfileRowProps) {
   return (
     <div
-      className="group flex w-full items-center gap-2 px-4 py-1.5 border-b border-separator/50 last:border-b-0 hover:bg-control-subtle transition-colors cursor-default"
-      onDoubleClick={() => {
-        if (!connecting) onConnect();
-      }}
+      data-selected={selected}
+      className={cn(
+        "selectable-row selectable-row-dense group relative flex w-full items-center gap-2 px-4 py-1.5 border-b border-separator/50 last:border-b-0 cursor-default",
+      )}
       onContextMenu={(e) => {
         e.preventDefault();
-        void handleRowMenu();
+        onSelect();
+        onMenu();
       }}
     >
-      <ProtocolBadge protocol={profile.protocol} size="small" className="w-16 justify-center" />
-      <Text variant="small-strong" truncate className="w-28 shrink-0">
-        {profile.name}
-      </Text>
-      <div className="flex items-center gap-2 flex-1 min-w-0 overflow-hidden">
-        <Text variant="small" color="secondary" truncate className="flex-1 min-w-0 shrink tabular-nums">
+      <button
+        type="button"
+        aria-label={`Select ${profile.name}`}
+        aria-pressed={selected}
+        className="flex flex-1 min-w-0 items-center gap-2 text-left"
+        onClick={onSelect}
+        onDoubleClick={() => {
+          if (!connecting) onConnect();
+        }}
+      >
+        <StarIcon
+          className={cn("size-3.5 shrink-0", favorite ? "fill-current text-support-orange" : "text-tertiary/30")}
+          aria-label={favorite ? "Favorite" : undefined}
+        />
+        <ProtocolBadge protocol={profile.protocol} size="small" className="w-16 shrink-0 justify-center" />
+        <Text variant="small-strong" truncate className="w-28 shrink-0">
+          {profile.name}
+        </Text>
+        <Text variant="small" color="secondary" truncate className="flex-1 min-w-0 tabular-nums">
           {profile.host}:{profile.port}
         </Text>
-        <Text variant="small" color="tertiary" truncate className="flex-1 min-w-0 shrink">
+        <Text variant="small" color="tertiary" truncate className="hidden 2xl:block w-24 shrink-0">
           {profile.username}
         </Text>
-        <div className="flex items-center gap-1 flex-1 min-w-0 overflow-hidden">
+        <span className="hidden 2xl:flex items-center gap-1 w-20 shrink-0 overflow-hidden">
           {profile.tags.map((tag) => (
             <Badge key={tag} color="secondary" size="small" className="shrink-0">
               {tag}
             </Badge>
           ))}
-        </div>
-      </div>
-      {profile.protocol !== "serial" && (
-        <Text variant="small" color="tertiary" className="w-32 shrink-0">
-          <ReachabilityStatus host={profile.host} port={profile.port} />
+        </span>
+        {profile.protocol !== "serial" && (
+          <Text variant="small" color="tertiary" className="hidden 2xl:block w-32 shrink-0">
+            <ReachabilityStatus host={profile.host} port={profile.port} />
+          </Text>
+        )}
+        <Text variant="small" color="tertiary" truncate className="hidden 2xl:block w-28 shrink-0">
+          Last: {formatLastConnected(profile.lastConnectedAt)}
         </Text>
-      )}
-      <Text variant="small" color="tertiary" truncate className="w-28 shrink-0">
-        Last: {formatLastConnected(profile.lastConnectedAt)}
-      </Text>
+      </button>
       <Button
         variant="transparent"
         size="small"
         iconOnly
-        // Visible on hover, and whenever it has keyboard focus.
-        className="shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
-        onClick={() => void handleRowMenu()}
+        className="shrink-0"
+        onClick={() => {
+          onSelect();
+          onMenu();
+        }}
         onDoubleClick={(e) => e.stopPropagation()}
         aria-label={`More actions for ${profile.name}`}
       >
@@ -83,13 +87,15 @@ export function ProfileRow({ profile, connecting, onConnect, onEdit, onDuplicate
       <Button
         variant="accent"
         size="small"
-        className="shrink-0 w-24"
+        iconOnly
+        className="shrink-0"
         onClick={onConnect}
         onDoubleClick={(e) => e.stopPropagation()}
         disabled={connecting}
+        aria-label={`${connecting ? "Connecting to" : "Connect to"} ${profile.name}`}
+        title={connecting ? "Connecting…" : "Connect"}
       >
         {connecting ? <Loader2Icon className="size-3.5 animate-spin" /> : <PlugIcon className="size-3.5" />}
-        {connecting ? "Connecting" : "Connect"}
       </Button>
     </div>
   );

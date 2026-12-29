@@ -32,6 +32,11 @@ interface ConnectionListProps {
   onNewConnection: () => void;
   onClearSearch: () => void;
   onClearFilters: () => void;
+  selectedId: string | null;
+  favorites: readonly string[];
+  onSelect: (profile: ConnectionProfileDTO) => void;
+  onFavorite: (profile: ConnectionProfileDTO) => void;
+  onMenu: (profile: ConnectionProfileDTO) => void;
 }
 
 export function ConnectionList(props: ConnectionListProps) {
@@ -92,9 +97,14 @@ export function ConnectionList(props: ConnectionListProps) {
             </h3>
           )}
           {viewMode === "grid" ? (
-            <div className="px-5 py-2 grid grid-cols-[repeat(auto-fit,minmax(260px,340px))] gap-4">
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,240px),1fr))] gap-3 px-5 py-2">
               {section.profiles.map((profile) => (
-                <ProfileCard key={profile.id} profile={profile} {...handlers(props, profile)} />
+                <ProfileCard
+                  key={profile.id}
+                  profile={profile}
+                  {...handlers(props, profile)}
+                  onFavorite={() => props.onFavorite(profile)}
+                />
               ))}
             </div>
           ) : (
@@ -117,5 +127,9 @@ function handlers(props: ConnectionListProps, profile: ConnectionProfileDTO) {
     onEdit: () => props.onEdit(profile),
     onDuplicate: () => props.onDuplicate(profile),
     onDelete: () => props.onDelete(profile),
+    selected: props.selectedId === profile.id,
+    favorite: props.favorites.includes(profile.id),
+    onSelect: () => props.onSelect(profile),
+    onMenu: () => props.onMenu(profile),
   };
 }

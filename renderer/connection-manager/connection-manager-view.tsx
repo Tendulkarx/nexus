@@ -7,7 +7,17 @@
  */
 import * as React from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { AlertDialog, ScrollArea, toast } from "@renderer/lib/ui";
+import {
+  AlertDialog,
+  Dialog,
+  ScrollArea,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+  toast,
+} from "@renderer/lib/ui";
 import { ipc } from "@renderer/lib/ipc";
 import {
   NEW_CONNECTION_EVENT,
@@ -30,7 +40,6 @@ import {
   matchesShowItem,
   resolveShowItem,
   showItems,
-  type ShowItem,
 } from "./connection-filters";
 import { ConnectionsToolbar, type ViewMode } from "./connections-toolbar";
 import { ConnectionList, type ConnectionSection } from "./connection-list";
@@ -40,12 +49,20 @@ import { useConnect } from "./use-connect";
 import { onEditProfileRequest } from "./connect-store";
 import { PasswordPromptHost } from "./password-prompt";
 import { AuthPromptHost } from "./auth-prompt-host";
+import {
+  selectConnection,
+  selectConnectionGroup,
+  toggleFavorite,
+  useConnectionBrowser,
+} from "./connection-browser-store";
+import { ConnectionDetails } from "./connection-details";
+import { folderLabel } from "./folder-label";
 
 export function ConnectionManagerView() {
   const qc = useQueryClient();
   const { connect, isConnecting } = useConnect();
 
-  const [show, setShow] = React.useState<ShowItem>(SHOW_ALL);
+  const { show, favorites, selectedId } = useConnectionBrowser();
   const [search, setSearch] = React.useState("");
   const [selectedTags, setSelectedTags] = React.useState<string[]>([]);
   const [editor, setEditor] = React.useState<EditorTarget | null>(null);
@@ -55,7 +72,10 @@ export function ConnectionManagerView() {
   const [showExport, setShowExport] = React.useState(false);
   const [importFilePath, setImportFilePath] = React.useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = React.useState<ConnectionProfileDTO | null>(null);
-  const [viewMode, setViewMode] = usePersistedState<ViewMode>("connection-manager:view-mode", "grid");
+  const [viewMode, setViewMode] = usePersistedState<ViewMode>("connection-manager:view-mode", "list");
+  const [detailsVisible, setDetailsVisible] = usePersistedState("connection-manager:details-visible", true);
+  const [moveTarget, setMoveTarget] = React.useState<ConnectionProfileDTO | null>(null);
+  const [moveFolderId, setMoveFolderId] = React.useState("ungrouped");
 
   const connectionsQuery = useQuery({
     queryKey: ["connections"],
@@ -75,6 +95,15 @@ export function ConnectionManagerView() {
     mutationFn: (id: string) => ipc.connections.delete({ id }),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ["connections"] }),
     onError: (err) => toast.error("Couldn't delete the connection", { description: errorMessage(err) }),
+  });
+  const moveMutation = useMutation({
+    mutationFn: ({ id, folderId }: { id: string; folderId: string | null }) =>
+      ipc.connections.moveToFolder({ id, folderId }),
+    onSuccess: () => {
+      setMoveTarget(null);
+      void qc.invalidateQueries({ queryKey: ["connections"] });
+    },
+    onError: (err) => toast.error("Couldn't move the connection", { description: errorMessage(err) }),
   });
 
   React.useEffect(() => {
@@ -114,12 +143,15 @@ export function ConnectionManagerView() {
 
   const items = showItems(profiles, folders);
   const activeShow = resolveShowItem(show, items);
+  const folderIds = new Set(folders.map((folder) => folder.id));
   const showOptions = items.map((item) => ({
     item,
-    count: profiles.filter((p) => matchesShowItem(p, item)).length,
+    count: profiles.filter((p) => matchesShowItem(p, item, favorites, folderIds)).length,
+    label: item.kind === "folder" ? folderLabel(item.folder, folders) : undefined,
   }));
   const filters = { search, show: activeShow, tags: selectedTags };
-  const filteredProfiles = filterProfiles(profiles, filters);
+  const filteredProfiles = filterProfiles(profiles, filters, favorites, folderIds);
+  const selected = filteredProfiles.find((profile) => profile.id === selectedId) ?? filteredProfiles[0] ?? null;
   const allTags = collectTags(profiles);
 
   // Folder headings, as in the Sessions sidebar. Not for Recent (its order is the point) or a single
@@ -177,8 +209,29 @@ export function ConnectionManagerView() {
 
   function clearFilters() {
     setSearch("");
-    setShow(SHOW_ALL);
+    selectConnectionGroup(SHOW_ALL);
     setSelectedTags([]);
+  }
+
+  async function profileMenu(profile: ConnectionProfileDTO) {
+    const result = await window.nexusAPI.Menu.popup({
+      items: [
+        { label: favorites.includes(profile.id) ? "Remove from Favorites" : "Add to Favorites", commandId: 1 },
+        { label: "Move to Group…", commandId: 2 },
+        { type: "separator" },
+        { label: "Edit…", commandId: 3 },
+        { label: "Duplicate…", commandId: 4 },
+        { type: "separator" },
+        { label: "Delete…", commandId: 5 },
+      ],
+    });
+    if (result.commandId === 1) toggleFavorite(profile.id);
+    else if (result.commandId === 2) {
+      setMoveFolderId(profile.folderId && folderIds.has(profile.folderId) ? profile.folderId : "ungrouped");
+      setMoveTarget(profile);
+    } else if (result.commandId === 3) setEditor({ mode: "edit", profile });
+    else if (result.commandId === 4) setEditor({ mode: "duplicate", profile });
+    else if (result.commandId === 5) setDeleteTarget(profile);
   }
 
   return (
@@ -186,46 +239,67 @@ export function ConnectionManagerView() {
       <div className="flex-1 min-h-0 flex flex-col">
         <QuickConnectBar />
 
-        <ScrollArea
-          className="flex-1"
-          toolbar={
-            <ConnectionsToolbar
-              search={search}
-              onSearchChange={setSearch}
-              show={activeShow}
-              showOptions={showOptions}
-              onShowChange={setShow}
-              matchCount={filteredProfiles.length}
+        <div className="flex flex-1 min-h-0 min-w-0">
+          <ScrollArea
+            className="flex-1 min-w-0"
+            toolbar={
+              <ConnectionsToolbar
+                search={search}
+                onSearchChange={setSearch}
+                show={activeShow}
+                showOptions={showOptions}
+                onShowChange={selectConnectionGroup}
+                matchCount={filteredProfiles.length}
+                viewMode={viewMode}
+                onViewModeChange={setViewMode}
+                allTags={allTags}
+                selectedTags={selectedTags}
+                onToggleTag={(tag) =>
+                  setSelectedTags((prev) => (prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]))
+                }
+                onClearTags={() => setSelectedTags([])}
+                onNewConnection={() => setEditor({ mode: "new" })}
+                onMoreActions={() => void handleMoreActions()}
+                detailsVisible={detailsVisible}
+                onToggleDetails={() => setDetailsVisible(!detailsVisible)}
+              />
+            }
+          >
+            <ConnectionList
+              status={connectionsQuery.status}
+              error={connectionsQuery.error}
+              onRetry={() => void connectionsQuery.refetch()}
+              sections={sections}
+              emptyKind={filteredProfiles.length === 0 ? emptyListKind(profiles.length, filters) : null}
               viewMode={viewMode}
-              onViewModeChange={setViewMode}
-              allTags={allTags}
-              selectedTags={selectedTags}
-              onToggleTag={(tag) =>
-                setSelectedTags((prev) => (prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]))
-              }
-              onClearTags={() => setSelectedTags([])}
+              isConnecting={isConnecting}
+              onConnect={(profile) => void connect(profile)}
+              onEdit={(profile) => setEditor({ mode: "edit", profile })}
+              onDuplicate={(profile) => setEditor({ mode: "duplicate", profile })}
+              onDelete={setDeleteTarget}
               onNewConnection={() => setEditor({ mode: "new" })}
-              onMoreActions={() => void handleMoreActions()}
+              onClearSearch={() => setSearch("")}
+              onClearFilters={clearFilters}
+              selectedId={selected?.id ?? null}
+              favorites={favorites}
+              onSelect={(profile) => selectConnection(profile.id)}
+              onFavorite={(profile) => toggleFavorite(profile.id)}
+              onMenu={(profile) => void profileMenu(profile)}
             />
-          }
-        >
-          <ConnectionList
-            status={connectionsQuery.status}
-            error={connectionsQuery.error}
-            onRetry={() => void connectionsQuery.refetch()}
-            sections={sections}
-            emptyKind={filteredProfiles.length === 0 ? emptyListKind(profiles.length, filters) : null}
-            viewMode={viewMode}
-            isConnecting={isConnecting}
-            onConnect={(profile) => void connect(profile)}
-            onEdit={(profile) => setEditor({ mode: "edit", profile })}
-            onDuplicate={(profile) => setEditor({ mode: "duplicate", profile })}
-            onDelete={setDeleteTarget}
-            onNewConnection={() => setEditor({ mode: "new" })}
-            onClearSearch={() => setSearch("")}
-            onClearFilters={clearFilters}
-          />
-        </ScrollArea>
+          </ScrollArea>
+          {detailsVisible && (
+            <ConnectionDetails
+              profile={selected}
+              folders={folders}
+              favorite={selected ? favorites.includes(selected.id) : false}
+              connecting={selected ? isConnecting(selected.id) : false}
+              onConnect={() => selected && void connect(selected)}
+              onEdit={() => selected && setEditor({ mode: "edit", profile: selected })}
+              onMenu={() => selected && void profileMenu(selected)}
+              onFavorite={() => selected && toggleFavorite(selected.id)}
+            />
+          )}
+        </div>
       </div>
 
       <ConnectionEditorDialog
@@ -243,6 +317,34 @@ export function ConnectionManagerView() {
       <ExportConnectionsDialog open={showExport} onOpenChange={setShowExport} profiles={profiles} />
       <ImportConnectionsDialog filePath={importFilePath} onClose={() => setImportFilePath(null)} />
       <NewFolderDialog open={showNewFolder} onOpenChange={setShowNewFolder} />
+      <Dialog
+        open={moveTarget !== null}
+        onOpenChange={(open) => !open && setMoveTarget(null)}
+        title={`Move ${moveTarget?.name ?? "connection"} to group`}
+        size="small"
+        confirmLabel="Move"
+        confirmDisabled={moveMutation.isPending || (moveFolderId !== "ungrouped" && !folderIds.has(moveFolderId))}
+        onConfirm={() =>
+          moveTarget &&
+          moveMutation.mutate({ id: moveTarget.id, folderId: moveFolderId === "ungrouped" ? null : moveFolderId })
+        }
+      >
+        <div className="p-4">
+          <Select value={moveFolderId} onValueChange={setMoveFolderId}>
+            <SelectTrigger aria-label="Destination group" className="w-full">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="ungrouped">Ungrouped</SelectItem>
+              {folders.map((folder) => (
+                <SelectItem key={folder.id} value={folder.id}>
+                  {folderLabel(folder, folders)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      </Dialog>
       <SshConfigImportDialog open={showSshConfigImport} onOpenChange={setShowSshConfigImport} />
       <SessionImportDialog path={sessionImportFile} onClose={() => setSessionImportFile(null)} />
 

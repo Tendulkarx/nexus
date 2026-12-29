@@ -133,10 +133,12 @@ export function SidebarListItem<T>({ item, icon, title, accessory }: SidebarList
     <button
       type="button"
       onClick={() => ctx.onSelectedItemChange(item)}
+      aria-current={selected ? "page" : undefined}
+      data-selected={selected}
       className={cn(
-        "flex items-center gap-2 rounded-medium px-2 py-1.5 text-sm text-left transition-colors",
+        "selectable-row relative flex items-center gap-2 rounded-medium px-2 py-1.5 text-sm text-left",
         focusRing,
-        selected ? "bg-control text-primary" : "text-secondary hover:bg-control-subtle hover:text-primary",
+        selected ? "text-primary" : "text-secondary hover:text-primary",
       )}
     >
       {icon && <span className="shrink-0">{icon}</span>}

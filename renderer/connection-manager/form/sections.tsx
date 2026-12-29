@@ -51,10 +51,10 @@ export function ProtocolPicker({ value, onChange }: { value: Protocol; onChange:
           <RxRadio.Item
             key={v}
             value={v}
+            data-selected={selected}
             className={cn(
-              "flex items-start gap-2.5 rounded-card border p-2.5 text-left transition-colors",
+              "selectable-card relative flex items-start gap-2.5 rounded-card border border-separator p-2.5 text-left",
               focusRing,
-              selected ? "border-accent bg-accent/10" : "border-separator hover:bg-control-subtle",
             )}
           >
             <ProtocolIcon protocol={v} className={cn("mt-0.5 size-4", selected ? "text-accent" : "text-secondary")} />

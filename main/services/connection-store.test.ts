@@ -74,4 +74,21 @@ describe("ConnectionStore", () => {
     await store.applySync({ upsertProfiles: [], deleteProfileIds: [b.id, "unknown"], upsertFolders: [] });
     expect(deleted).toEqual([[a.id], [b.id]]);
   });
+
+  it("deletes a folder without deleting its connections or nested folders", async () => {
+    const store = new ConnectionStore();
+    const parent = await store.createFolder("Parent");
+    const folder = await store.createFolder("Folder", parent.id);
+    const child = await store.createFolder("Child", folder.id);
+    const profile = await store.create({ ...input, folderId: folder.id });
+    const previousProfileUpdatedAt = profile.updatedAt ?? 0;
+    const previousChildUpdatedAt = child.updatedAt ?? 0;
+    await store.deleteFolder(folder.id);
+    const result = await store.list();
+    expect(result.profiles.find((item) => item.id === profile.id)?.folderId).toBeNull();
+    expect(result.profiles.find((item) => item.id === profile.id)?.updatedAt).toBeGreaterThan(previousProfileUpdatedAt);
+    expect(result.folders.find((item) => item.id === child.id)?.parentId).toBe(parent.id);
+    expect(result.folders.find((item) => item.id === child.id)?.updatedAt).toBeGreaterThan(previousChildUpdatedAt);
+    expect(result.folders.some((item) => item.id === folder.id)).toBe(false);
+  });
 });

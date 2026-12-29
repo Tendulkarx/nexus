@@ -71,6 +71,8 @@ export const FileRow = React.memo(function FileRow({
       id={rowId(listId, index)}
       role="option"
       aria-selected={selected}
+      data-selected={selected}
+      data-selection-focused={listHasFocus}
       data-index={index}
       draggable
       onDragStart={(e) => onRowDragStart(index, e)}
@@ -79,8 +81,7 @@ export const FileRow = React.memo(function FileRow({
       onContextMenu={(e) => onRowContextMenu(index, e)}
       style={{ transform: `translateY(${top}px)`, height: ROW_HEIGHT }}
       className={cn(
-        "absolute left-0 right-0 top-0 flex items-center gap-3 px-3 text-xs text-primary cursor-default select-none",
-        selected ? (listHasFocus ? "bg-focus/30" : "bg-control") : "hover:bg-control-subtle",
+        "selectable-row selectable-row-dense absolute left-0 right-0 top-0 flex items-center gap-3 px-3 text-xs text-primary cursor-default select-none",
         focused && listHasFocus && "outline-2 -outline-offset-2 outline-accent rounded-[4px]",
       )}
     >

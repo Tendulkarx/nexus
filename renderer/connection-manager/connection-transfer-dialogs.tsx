@@ -192,14 +192,14 @@ export function NewFolderDialog({ open, onOpenChange }: { open: boolean; onOpenC
       void qc.invalidateQueries({ queryKey: ["connections"] });
       onOpenChange(false);
     },
-    onError: (err) => toast.error("Couldn't create the folder", { description: errorMessage(err) }),
+    onError: (err) => toast.error("Couldn't create the group", { description: errorMessage(err) }),
   });
 
   return (
     <Dialog
       open={open}
       onOpenChange={onOpenChange}
-      title="New Folder"
+      title="New Group"
       size="small"
       form
       confirmLabel="Create"
@@ -208,7 +208,7 @@ export function NewFolderDialog({ open, onOpenChange }: { open: boolean; onOpenC
     >
       <div className="px-4 py-3">
         <Field label="Name" className="py-0">
-          <Input autoFocus placeholder="Folder name" value={name} onChange={(e) => setName(e.target.value)} />
+          <Input autoFocus placeholder="Group name" value={name} onChange={(e) => setName(e.target.value)} />
         </Field>
       </div>
     </Dialog>

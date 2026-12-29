@@ -37,8 +37,10 @@ describe("showItems", () => {
   it("lists All, Recent, folders, then protocols in use", () => {
     expect(showItems(all, folders).map(showItemKey)).toEqual([
       "all",
+      "favorites",
       "recent",
       "folder:f1",
+      "ungrouped",
       "protocol:sftp",
       "protocol:ssh",
       "protocol:rdp",
@@ -62,6 +64,16 @@ describe("filterProfiles", () => {
 
   it("sorts Recent newest first and leaves out never-connected profiles", () => {
     expect(filterProfiles(all, { ...none, show: { kind: "recent" } })).toEqual([db, web]);
+  });
+
+  it("filters favorites, orphaned folders, and tags in search", () => {
+    const ids = new Set(["f1"]);
+    expect(filterProfiles(all, { ...none, show: { kind: "favorites" } }, [web.id], ids)).toEqual([web]);
+    expect(filterProfiles(all, { ...none, show: { kind: "ungrouped" } }, [], ids)).toEqual([db, win]);
+    expect(filterProfiles(all, { ...none, search: "PROD" })).toEqual([web]);
+    expect(
+      filterProfiles([profile({ folderId: "gone" })], { ...none, show: { kind: "ungrouped" } }, [], ids),
+    ).toHaveLength(1);
   });
 });
 
