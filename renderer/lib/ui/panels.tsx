@@ -1,18 +1,18 @@
 import * as React from "react";
-import { PanelGroup as Rx, Panel as RxPanel, PanelResizeHandle } from "react-resizable-panels";
+import { Group, Panel as RxPanel, Separator } from "react-resizable-panels";
 import { cn } from "../cn";
 
-interface PanelGroupProps extends Omit<React.ComponentPropsWithoutRef<typeof Rx>, "direction"> {
-  storageKey?: string;
-  direction?: React.ComponentPropsWithoutRef<typeof Rx>["direction"];
+interface PanelGroupProps extends Omit<React.ComponentPropsWithoutRef<typeof Group>, "orientation"> {
+  direction?: "horizontal" | "vertical";
 }
 
 /** Resizable dual-pane layout. */
-export function PanelGroup({ storageKey, className, children, direction = "horizontal", ...props }: PanelGroupProps) {
+export function PanelGroup({ className, children, direction = "horizontal", ...props }: PanelGroupProps) {
   return (
-    <Rx
-      direction={direction}
-      autoSaveId={storageKey}
+    <Group
+      orientation={direction}
+      // The pointer target around each 1px handle: 5px either side.
+      resizeTargetMinimumSize={{ fine: 11, coarse: 21 }}
       className={cn("flex", className)}
       {...props}
     >
@@ -20,7 +20,7 @@ export function PanelGroup({ storageKey, className, children, direction = "horiz
         i === 0
           ? [child]
           : [
-              <PanelResizeHandle
+              <Separator
                 key={`handle-${i}`}
                 // The library takes the pointer up to 5px around this element, so it's inset by that much at both
                 // ends (the line itself isn't): otherwise it steals the middle of the resize handles next to the group.
@@ -34,15 +34,21 @@ export function PanelGroup({ storageKey, className, children, direction = "horiz
               child,
             ],
       )}
-    </Rx>
+    </Group>
   );
 }
 
-interface PanelProps extends React.ComponentPropsWithoutRef<typeof RxPanel> {
-  /** Pixel-ish minimum hint from the original API; react-resizable-panels uses percentages. */
+interface PanelProps extends Omit<React.ComponentPropsWithoutRef<typeof RxPanel>, "minSize"> {
+  /** In tenths of a percent of the group (120 = 12%), capped at 40%. */
   minSize?: number;
 }
 
 export function Panel({ minSize, className, ...props }: PanelProps) {
-  return <RxPanel minSize={minSize ? Math.min(40, minSize / 10) : undefined} className={cn("min-w-0", className)} {...props} />;
+  return (
+    <RxPanel
+      minSize={minSize ? `${Math.min(40, minSize / 10)}%` : undefined}
+      className={cn("min-w-0", className)}
+      {...props}
+    />
+  );
 }

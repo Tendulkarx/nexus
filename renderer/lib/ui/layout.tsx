@@ -1,5 +1,5 @@
 import * as React from "react";
-import { PanelGroup as Rx, Panel as RxPanel, PanelResizeHandle } from "react-resizable-panels";
+import { Group, Panel as RxPanel, Separator, useDefaultLayout } from "react-resizable-panels";
 import { cn } from "../cn";
 import { Input, focusRing } from "./primitives";
 import { FieldControlIdContext } from "./field-context";
@@ -7,9 +7,10 @@ import { FieldControlIdContext } from "./field-context";
 // ── SplitView (persisted sidebar + main content) ────────────────────────
 
 interface SplitViewProps {
-  storageKey?: string;
+  storageKey: string;
   sidebar: React.ReactNode;
   children: React.ReactNode;
+  /** Sizes are percentages of the window width. */
   defaultSize?: number;
   minSize?: number;
   maxSize?: number;
@@ -23,16 +24,29 @@ export function SplitView({
   minSize = 14,
   maxSize = 40,
 }: SplitViewProps) {
+  const { defaultLayout, onLayoutChanged } = useDefaultLayout({ id: storageKey, storage: localStorage });
   return (
-    <Rx direction="horizontal" autoSaveId={storageKey} className="flex h-full bg-shell" data-vibrant-sidebar="">
-      <RxPanel defaultSize={defaultSize} minSize={minSize} maxSize={maxSize} className="min-w-0">
+    <Group
+      orientation="horizontal"
+      defaultLayout={defaultLayout}
+      onLayoutChanged={onLayoutChanged}
+      className="flex h-full bg-shell"
+      data-vibrant-sidebar=""
+    >
+      <RxPanel
+        id="sidebar"
+        defaultSize={`${defaultSize}%`}
+        minSize={`${minSize}%`}
+        maxSize={`${maxSize}%`}
+        className="min-w-0"
+      >
         {sidebar}
       </RxPanel>
-      <PanelResizeHandle className="w-1 rounded-full hover:bg-focus transition-colors" />
-      <RxPanel className="min-w-0 py-1.5 pr-1.5">
+      <Separator className="w-1 rounded-full hover:bg-focus transition-colors" />
+      <RxPanel id="content" className="min-w-0 py-1.5 pr-1.5">
         <div className="panel h-full">{children}</div>
       </RxPanel>
-    </Rx>
+    </Group>
   );
 }
 
