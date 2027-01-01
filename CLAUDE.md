@@ -36,7 +36,9 @@ web-side `renderer/` — both must pass), `npm run lint`, and `npm run test` aft
 
 - `main/` — Electron main process, Node/TypeScript, built by electron-vite as CJS-free ESM (`"type":
   "module"` in package.json — watch for the electron-updater default-export workaround in `main/index.ts`
-  when importing other CJS-only packages).
+  when importing other CJS-only packages). electron-vite 6 injects `require`, `__dirname` and `__filename` into
+  the main bundle, so don't declare those names in `main/` (use `nativeRequire`, `moduleDir`): it builds and
+  tests fine but the app crashes on launch. CI runs `node --check` on the built bundle to catch this.
 - `renderer/` — React 19 UI, loaded into two BrowserWindows: `main-window.html` (the primary app) and
   `settings-window.html` (see `main/windows/settings-window.ts`).
 - `renderer/preload.ts` — the **only** file allowed to import `"electron"` on the renderer side. It exposes

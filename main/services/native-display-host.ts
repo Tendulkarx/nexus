@@ -29,8 +29,9 @@ import { logger } from "../logger.js";
 import type { DesktopProblem, DesktopSize } from "@shared/display-resolution";
 import type { DisplayBounds, DisplaySessionState, Protocol } from "@shared/ipc-contract";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const require = createRequire(import.meta.url);
+const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+// Not named `require`: electron-vite declares its own `require` in the built main bundle.
+const nativeRequire = createRequire(import.meta.url);
 
 /** What the server is showing, and what became of the size it was asked for. */
 export interface NativeDesktopReport {
@@ -114,7 +115,7 @@ function resolveAddonPath(): string {
         "Release",
         "nexus_display_host.node",
       )
-    : path.join(__dirname, "..", "..", "native", "nexus-display-host", "build", "Release", "nexus_display_host.node");
+    : path.join(moduleDir, "..", "..", "native", "nexus-display-host", "build", "Release", "nexus_display_host.node");
 }
 
 /** What the Remote Desktop pane shows when the addon can't be loaded. */
@@ -130,7 +131,7 @@ function loadAddon(): NativeAddon {
   if (addon) return addon;
   if (loadError) throw loadError;
   try {
-    addon = require(resolveAddonPath()) as NativeAddon;
+    addon = nativeRequire(resolveAddonPath()) as NativeAddon;
     return addon;
   } catch (err) {
     logger.warn("native-display-host", "Couldn't load the native Remote Desktop addon", {
