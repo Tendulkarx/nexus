@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.6.1](https://github.com/Tendulkarx/nexus/compare/v1.6.0...v1.6.1) (2027-01-01)
+
+
+### Fixes
+
+* **deps:** update dependencies, including major versions ([#6](https://github.com/Tendulkarx/nexus/issues/6)) ([8a0eea2](https://github.com/Tendulkarx/nexus/commit/8a0eea212264a0ac17206cf7763ab7696e7d830c))
+* **deps:** update the updater's semver to close a security alert ([#3](https://github.com/Tendulkarx/nexus/issues/3)) ([d8c8bcb](https://github.com/Tendulkarx/nexus/commit/d8c8bcb989d8b645a1f83d0b2da32f62fabd5040))
+
 ## [1.6.0](https://github.com/Tendulkarx/nexus/compare/v1.5.0...v1.6.0) (2027-01-01)
 
 
