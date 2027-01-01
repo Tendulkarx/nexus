@@ -2,14 +2,17 @@
 
 A remote-session manager for macOS. SSH, SFTP, FTP, RDP, VNC, Mosh, Telnet and serial connections live in one window, with a terminal and a file browser side by side.
 
-![Nexus showing saved connections grouped by folder, with protocol badges and quick connect](docs/screenshot.png)
+**[Download the latest release](https://github.com/Tendulkarx/nexus/releases/latest)** · Apple silicon · macOS 13 Ventura or later
+
+![Nexus showing saved connections listed by group, with protocol badges, quick connect and a connection's details](docs/screenshot.png)
 
 ## Features
 
 **Connections**
 
 - SSH and SFTP, FTP and FTPS, Mosh, Telnet, serial, a local shell, RDP and VNC.
-- Saved connections with groups, tags and a health dot that shows whether each host is reachable.
+- Saved connections with groups, favourites, tags and a port check that shows whether each host answers.
+- Save your open tabs as a workspace and reopen them together.
 - Passwords and key passphrases encrypted with the macOS keychain (Electron `safeStorage`), never stored in plain text.
 - Import from `~/.ssh/config`, including jump hosts.
 - Sync saved connections between Macs through a folder you choose, such as iCloud Drive or Dropbox. Nexus reads and writes one file there and talks to no sync service itself.
