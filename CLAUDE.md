@@ -175,7 +175,7 @@ in `VncSession.openStream()` — directly or through the profile's SSH jump host
 data that arrives before `vnc:open` returns its channelId (the server speaks first). **Exception to the
 secrets rule:** noVNC authenticates client-side, so `vnc:credentials` releases a VNC session's saved password
 to the renderer when the server asks. `scripts/fake-vnc-server.mjs` is an RFB 3.8 test server
-(`node scripts/fake-vnc-server.mjs --port 5901`). noVNC uses top-level await, hence `optimizeDeps.esbuildOptions.target`
+(`node scripts/fake-vnc-server.mjs --port 5901`). noVNC uses top-level await, hence `optimizeDeps.rolldownOptions`
 in `electron.vite.config.ts`. `main/services/connection-input.ts` (the single profile-coercion path, used by the connections handler,
 inline session profiles and imports) validates protocols against a `Record<Protocol, true>`,
 so a new protocol fails type-checking until it's accepted there.

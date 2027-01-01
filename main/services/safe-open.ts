@@ -89,7 +89,9 @@ export async function openDownloadedFile(filePath: string): Promise<void> {
   try {
     await run("/usr/bin/open", ["-t", filePath]);
   } catch (err) {
-    throw new Error(`Couldn't open the file in a text editor: ${err instanceof Error ? err.message : String(err)}`);
+    throw new Error(`Couldn't open the file in a text editor: ${err instanceof Error ? err.message : String(err)}`, {
+      cause: err,
+    });
   }
 }
 

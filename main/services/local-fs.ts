@@ -133,7 +133,7 @@ export class LocalFsService {
     };
     if (versionNow() !== expectedVersion) return conflict();
 
-    let mode = 0o600;
+    let mode: number;
     try {
       mode = syncFs.statSync(targetPath).mode & 0o777;
     } catch {
@@ -169,7 +169,9 @@ export class LocalFsService {
       await shell.trashItem(targetPath);
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      throw new Error(`Couldn't move "${path.basename(targetPath)}" to the Bin, so it wasn't deleted (${reason})`);
+      throw new Error(`Couldn't move "${path.basename(targetPath)}" to the Bin, so it wasn't deleted (${reason})`, {
+        cause: err,
+      });
     }
   }
 }

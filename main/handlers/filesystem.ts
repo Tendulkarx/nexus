@@ -46,7 +46,7 @@ export function registerFilesystemHandlers(): void {
     const session = sessionManager.get(reqString(obj, "sessionId", "remote:readFile"));
     const remotePath = reqString(obj, "path", "remote:readFile");
     const buffer = await session.readFile(remotePath, PREVIEW_MAX_BYTES);
-    let stamp = null;
+    let stamp: Awaited<ReturnType<typeof session.stat>>;
     try {
       stamp = await session.stat(remotePath);
     } catch {
