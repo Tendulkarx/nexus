@@ -35,6 +35,9 @@ jobs:
       - id: release
         uses: googleapis/release-please-action@v5.0.0
         with:
+          # With the owner's token the release commit and PR are authored by the owner
+          # (and CI runs on the PR); the workflow token authors them as a bot.
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 

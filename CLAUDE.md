@@ -294,6 +294,8 @@ so a new protocol fails type-checking until it's accepted there.
 - Macros (`shared/macros.ts`): a terminal's ● button records its input into a `MacroRecorder` (keystrokes under
   150 ms apart merge into one step; longer pauses are kept, capped at 5 s) and saves it as a `CommandSnippet` with
   `macro` steps. The snippet list replays it with `playMacro()` through the multi-exec targets, like typing.
+- Commits are authored by the repo owner only: no `Co-authored-by` or other attribution trailers, and never merge
+  a Dependabot PR directly (see "Limits" in `docs/releasing.md`).
 - CI/CD (`.github/workflows/`, `docs/releasing.md`): `ci.yml` runs type-check, lint, test and build on Linux, and
   `package-mac` packages an unsigned DMG on macOS (electron-builder recompiles native modules such as
   cpu-features for Electron, which broke the 1.2.0 release while `nan` was too old);
