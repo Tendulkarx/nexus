@@ -87,9 +87,15 @@ on the next release; `build/notarize.cjs` does the notarisation.
 - **Apple silicon only.** The vendored FreeRDP is built for the runner's arm64; an
   Intel build would need FreeRDP cross-compiled. The app itself has no other x64
   blocker (node-pty ships both prebuilds).
-- **Release PRs don't run CI.** PRs opened with the workflow token don't trigger
-  other workflows. They only change the version and changelog, so that's usually
-  fine; push an empty commit to the release branch if you want checks on one.
+- **Release PR author.** release-please uses the `RELEASE_PLEASE_TOKEN` secret: a
+  fine-grained token for this repository with read/write access to Contents, Issues
+  and Pull requests. Release commits are then authored by its owner. Without it (or
+  once it's deleted) the workflow token is used: commits come from
+  `github-actions[bot]` and release PRs don't run CI. An expired token fails the
+  release job, so renew it.
+- **Dependabot PRs.** Don't merge them directly, or `dependabot[bot]` becomes a
+  contributor. Re-commit the change under your own name (`git commit --reset-author`,
+  without the `Signed-off-by` line), open a PR for it and close Dependabot's.
 - **Runner minutes.** On a private repo, macOS minutes count 10×, so each release
   build (~10 minutes, longer when FreeRDP isn't cached) uses a noticeable share of
   the free allowance. CI runs on Linux for that reason.
