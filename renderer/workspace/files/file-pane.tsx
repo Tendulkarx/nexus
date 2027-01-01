@@ -152,6 +152,8 @@ function DelayedSpinner() {
 export interface FilePaneHandle {
   /** Moves keyboard focus into the list (Tab from the other pane). */
   focus: () => void;
+  /** Current selection in this pane, in list order. */
+  getSelectedFiles: () => FsEntry[];
 }
 
 interface FilePaneProps {
@@ -173,6 +175,8 @@ interface FilePaneProps {
   /** Entries dropped here from the other side (or Finder, on the remote pane), to transfer into this folder. */
   onReceive?: (items: TransferSource[]) => void;
   onSyncFolder?: (entry: FsEntry) => void;
+  onCanCompare?: (items: FsEntry[], side: "local" | "remote") => boolean;
+  onCompare?: (items: FsEntry[], side: "local" | "remote") => void;
   /** Tab in the list: focus the other pane of the dual view. */
   onSwitchPane?: () => void;
   handleRef?: React.Ref<FilePaneHandle>;
@@ -200,6 +204,8 @@ export const FilePane = React.memo(function FilePane({
   transferFolder,
   onReceive,
   onSyncFolder,
+  onCanCompare,
+  onCompare,
   onSwitchPane,
   handleRef,
 }: FilePaneProps) {
@@ -376,7 +382,6 @@ export const FilePane = React.memo(function FilePane({
   const refresh = React.useCallback(() => void qc.invalidateQueries({ queryKey }), [qc, queryKey]);
 
   const focusList = useStableCallback(() => scrollRef.current?.focus({ preventScroll: true }));
-  React.useImperativeHandle(handleRef, () => ({ focus: focusList }), [focusList]);
 
   const navigateUp = useStableCallback(() => {
     if (path === "/") return;
@@ -539,10 +544,17 @@ export const FilePane = React.memo(function FilePane({
     );
   }
 
-  const selectedEntries = (): FsEntry[] =>
-    selectedInOrder(sel, paths)
-      .map((p) => byPath.get(p))
-      .filter((e): e is FsEntry => !!e);
+  const selectedEntries = React.useCallback(
+    (): FsEntry[] =>
+      selectedInOrder(sel, paths)
+        .map((p) => byPath.get(p))
+        .filter((e): e is FsEntry => !!e),
+    [byPath, paths, sel],
+  );
+  React.useImperativeHandle(handleRef, () => ({ focus: focusList, getSelectedFiles: selectedEntries }), [
+    focusList,
+    selectedEntries,
+  ]);
 
   // ── Keyboard ───────────────────────────────────────────────────────────────
 
@@ -663,9 +675,11 @@ export const FilePane = React.memo(function FilePane({
       sync: 8,
       mkdir: 9,
       toggleHidden: 10,
+      compare: 11,
     } as const;
 
     const items: Array<{ label?: string; commandId?: number; type?: "separator" }> = [];
+    const canCompare = onCanCompare?.(active, mode) ?? false;
     if (!multi) {
       if (entry.isDir) {
         items.push({ label: "Open", commandId: CMD.open });
@@ -677,6 +691,10 @@ export const FilePane = React.memo(function FilePane({
           items.push({ label: "Edit in Default App", commandId: CMD.editExternal });
         }
       }
+      items.push({ type: "separator" });
+    }
+    if (canCompare) {
+      items.push({ label: "Compare", commandId: CMD.compare });
       items.push({ type: "separator" });
     }
     if (multi && isRemote && active.length <= MAX_QUICK_EDIT && active.every((e) => !e.isDir)) {
@@ -709,6 +727,9 @@ export const FilePane = React.memo(function FilePane({
         break;
       case CMD.quickEdit:
         for (const file of active) openInEditor(sessionId, file.path);
+        break;
+      case CMD.compare:
+        onCompare?.(active, mode);
         break;
       case CMD.transfer:
         onTransfer?.(active.map(toSource));

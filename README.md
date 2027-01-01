@@ -30,7 +30,7 @@ A remote-session manager for macOS. SSH, SFTP, FTP, RDP, VNC, Mosh, Telnet and s
 **Built-in tools**
 
 - Network scanner and port scanner.
-- File diff and folder compare.
+- File diff and folder compare. Select two files, right-click and choose **Compare** to open them in the diff tool.
 - Crontab editor for this Mac or a remote server, with plain-English schedules and next run times.
 - Homebrew manager for installing and updating packages.
 - One-click local servers: HTTP, SFTP, TFTP and iperf.

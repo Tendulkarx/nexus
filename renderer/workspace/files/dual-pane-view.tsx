@@ -8,7 +8,9 @@ import type { FsEntry, SessionInfo } from "@shared/ipc-contract";
 import { ipc } from "@renderer/lib/ipc";
 import { useRemoteCwd } from "@renderer/lib/remote-cwd-store";
 import { useStableCallback } from "@renderer/lib/use-stable-callback";
+import { openDiffFor } from "@renderer/tools/tool-tabs";
 import { FilePane, type FilePaneHandle } from "./file-pane";
+import { compareRequest } from "./compare-selection";
 import { lastLocalFolder, lastRemoteFolder, rememberLocalFolder, rememberRemoteFolder } from "./last-folders";
 import { useTransferFlow, type TransferSource } from "./transfer-flow";
 
@@ -19,6 +21,8 @@ interface DualPaneViewProps {
   /** Which sides are on screen. The other one stays mounted, keeping its folder and selection. */
   showLocal: boolean;
   showRemote: boolean;
+  /** Compare opens the Diff tool, which popped-out session windows don't have. */
+  allowCompare: boolean;
 }
 
 /**
@@ -30,7 +34,12 @@ interface DualPaneViewProps {
  * stable, so neither pane re-renders for the other's navigation or for
  * transfer progress. Tab in a list moves to the other pane.
  */
-export const DualPaneView = React.memo(function DualPaneView({ session, showLocal, showRemote }: DualPaneViewProps) {
+export const DualPaneView = React.memo(function DualPaneView({
+  session,
+  showLocal,
+  showRemote,
+  allowCompare,
+}: DualPaneViewProps) {
   const localRootsQuery = useQuery({
     queryKey: ["local:roots"],
     queryFn: () => ipc.local.roots(),
@@ -105,6 +114,28 @@ export const DualPaneView = React.memo(function DualPaneView({ session, showLoca
     setSyncTarget({ localRoot: localPath ?? entry.path, remoteRoot: entry.path });
   });
 
+  const buildCompareRequest = useStableCallback((active: FsEntry[], side: "local" | "remote") =>
+    compareRequest(
+      active,
+      side,
+      side === "local"
+        ? showRemote
+          ? (remotePane.current?.getSelectedFiles() ?? [])
+          : []
+        : showLocal
+          ? (localPane.current?.getSelectedFiles() ?? [])
+          : [],
+      session.sessionId,
+    ),
+  );
+  const canCompare = useStableCallback(
+    (active: FsEntry[], side: "local" | "remote") => allowCompare && buildCompareRequest(active, side) !== null,
+  );
+  const compare = useStableCallback((active: FsEntry[], side: "local" | "remote") => {
+    const files = buildCompareRequest(active, side);
+    if (files) openDiffFor(files);
+  });
+
   const focusRemote = useStableCallback(() => remotePane.current?.focus());
   const focusLocal = useStableCallback(() => localPane.current?.focus());
 
@@ -136,6 +167,8 @@ export const DualPaneView = React.memo(function DualPaneView({ session, showLoca
             transferFolder={showRemote ? undefined : remotePath}
             onReceive={download}
             onSyncFolder={handleSyncFromLocal}
+            onCanCompare={canCompare}
+            onCompare={compare}
             onSwitchPane={showRemote ? focusRemote : undefined}
             handleRef={localPane}
           />
@@ -169,6 +202,8 @@ export const DualPaneView = React.memo(function DualPaneView({ session, showLoca
             transferFolder={showLocal ? undefined : localPath}
             onReceive={upload}
             onSyncFolder={handleSyncFromRemote}
+            onCanCompare={canCompare}
+            onCompare={compare}
             onSwitchPane={showLocal ? focusLocal : undefined}
             handleRef={remotePane}
           />

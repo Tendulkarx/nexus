@@ -453,7 +453,12 @@ export const WorkspaceView = React.memo(function WorkspaceView({ sessionId, canP
                     style={{ flexGrow: showEditor ? filesRatio : 1, minWidth: showEditor ? 200 : undefined }}
                   >
                     <React.Suspense fallback={<ViewFallback />}>
-                      <DualPaneView session={session} showLocal={showLocal} showRemote={showRemote} />
+                      <DualPaneView
+                        session={session}
+                        showLocal={showLocal}
+                        showRemote={showRemote}
+                        allowCompare={inShell}
+                      />
                     </React.Suspense>
                   </div>
                 )}

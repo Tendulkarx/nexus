@@ -25,8 +25,11 @@ import {
   type ThreeWayMergeResult,
 } from "@shared/visual-merge";
 import { ToolLayout } from "./tool-layout";
+import { DIFF_FILES_EVENT, takePendingDiffFiles, type DiffFile } from "./tool-tabs";
 
 interface Side {
+  /** Server files are shown as copies: they have no version, so they can't be saved. */
+  remote?: boolean;
   name: string | null;
   doc: string;
   version: string | null;
@@ -34,6 +37,14 @@ interface Side {
 
 function basename(path: string): string {
   return path.split("/").pop() ?? path;
+}
+
+async function loadSide({ path, sessionId }: DiffFile): Promise<Side> {
+  const file = sessionId ? await ipc.remote.readFile({ sessionId, path }) : await ipc.local.readFile({ path });
+  if (file.isBinary) throw new Error(`${basename(path)} looks like a binary file`);
+  if (file.truncated) throw new Error(`${basename(path)} is too large to compare here (256 KB limit)`);
+  if (sessionId) return { name: path, doc: file.text, version: null, remote: true };
+  return { name: path, doc: file.text, version: file.version ?? null };
 }
 
 export function DiffTool() {
@@ -96,6 +107,24 @@ export function DiffTool() {
     };
   }, [sides]);
 
+  React.useEffect(() => {
+    async function loadPending() {
+      const files = takePendingDiffFiles();
+      if (!files) return;
+      try {
+        setSides(await Promise.all([loadSide(files[0]), loadSide(files[1])]));
+        setLocalWriteConflict(false);
+        setPendingSave(null);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Couldn't read the files");
+      }
+    }
+    void loadPending();
+    const onFiles = () => void loadPending();
+    window.addEventListener(DIFF_FILES_EVENT, onFiles);
+    return () => window.removeEventListener(DIFF_FILES_EVENT, onFiles);
+  }, []);
+
   async function openFile(index: 0 | 1) {
     const result = await window.nexusAPI.dialog.showOpenDialog({
       title: "Open file to compare",
@@ -114,8 +143,8 @@ export function DiffTool() {
         return;
       }
       const next: [Side, Side] = [
-        { name: sides[0].name, doc: docs.current[0], version: sides[0].version },
-        { name: sides[1].name, doc: docs.current[1], version: sides[1].version },
+        { ...sides[0], doc: docs.current[0] },
+        { ...sides[1], doc: docs.current[1] },
       ];
       next[index] = { name: path, doc: file.text, version: file.version ?? null };
       setSides(next);
@@ -179,7 +208,7 @@ export function DiffTool() {
 
   function applyMerged(index: 0 | 1) {
     const next = [...sides] as [Side, Side];
-    next[index] = { name: sides[index].name, doc: mergedText, version: sides[index].version };
+    next[index] = { ...sides[index], doc: mergedText };
     docs.current[index] = mergedText;
     setSides(next);
   }
@@ -241,14 +270,15 @@ export function DiffTool() {
 
   function swap() {
     setSides([
-      { name: sides[1].name, doc: docs.current[1], version: sides[1].version },
-      { name: sides[0].name, doc: docs.current[0], version: sides[0].version },
+      { ...sides[1], doc: docs.current[1] },
+      { ...sides[0], doc: docs.current[0] },
     ]);
   }
 
   function sideLabel(index: 0 | 1) {
-    const name = sides[index].name;
-    return name ? basename(name) : index === 0 ? "Left: paste or open a file" : "Right: paste or open a file";
+    const { name, remote } = sides[index];
+    if (!name) return index === 0 ? "Left: paste or open a file" : "Right: paste or open a file";
+    return remote ? `${basename(name)} (server copy)` : basename(name);
   }
 
   return (
@@ -287,10 +317,10 @@ export function DiffTool() {
             <Button variant="accent" onClick={runMerge}>
               Merge
             </Button>
-            <Button variant="filled" size="small" disabled={!sides[0].name} onClick={() => void saveLocal(0)}>
+            <Button variant="filled" size="small" disabled={!sides[0].version} onClick={() => void saveLocal(0)}>
               Save left
             </Button>
-            <Button variant="filled" size="small" disabled={!sides[1].name} onClick={() => void saveLocal(1)}>
+            <Button variant="filled" size="small" disabled={!sides[1].version} onClick={() => void saveLocal(1)}>
               Save right
             </Button>
             <Button variant="transparent" iconOnly onClick={() => navigateChange(-1)} aria-label="Previous change">

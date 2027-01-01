@@ -62,6 +62,32 @@ export function closeTool(id: ToolId): void {
   closeOpenSession(toolTabId(id));
 }
 
+// ── File panes → diff hand-off ───────────────────────────────────────────
+
+/** A file to load into one side of the diff; `sessionId` marks a file on that session's server. */
+export interface DiffFile {
+  path: string;
+  sessionId?: string;
+}
+
+/** Fired when files are queued for an already-open diff tool. */
+export const DIFF_FILES_EVENT = "nexus:diff-files";
+
+let pendingDiffFiles: [DiffFile, DiffFile] | null = null;
+
+/** Opens the diff tool with two files loaded, held like the port scanner's host below. */
+export function openDiffFor(files: [DiffFile, DiffFile]): void {
+  pendingDiffFiles = files;
+  openTool("diff");
+  window.dispatchEvent(new CustomEvent(DIFF_FILES_EVENT));
+}
+
+export function takePendingDiffFiles(): [DiffFile, DiffFile] | null {
+  const files = pendingDiffFiles;
+  pendingDiffFiles = null;
+  return files;
+}
+
 // ── Network scanner → port scanner hand-off ──────────────────────────────
 
 /** Fired when a host is queued for an already-open port scanner. */
