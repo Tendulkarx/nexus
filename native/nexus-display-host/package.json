@@ -13,7 +13,7 @@
     "node-addon-api": "^8.2.2"
   },
   "devDependencies": {
-    "node-gyp": "^10.2.0"
+    "node-gyp": "^13.2.0"
   },
   "engines": {
     "node": ">=20"
