@@ -1,6 +1,6 @@
 # Sample "MOSH CONNECT" output in a test fixture: a throwaway session key from a local
 # mosh-server used to capture the format, not a credential.
-ac62e8b267e06060221cd8c23bac3b5c0b4d40e4:main/services/sessions/mosh-session.test.ts:generic-api-key:27
+3de69fc006cfc053f09d8d1273c219c4086387ea:main/services/sessions/mosh-session.test.ts:generic-api-key:27
 
 # Public example UUIDs used solely as synthetic transfer-resume tokens in tests.
 47ff9db4788d4b3488424e27268317090e6452ec:main/services/sessions/sftp-transfer.test.ts:generic-api-key:289
