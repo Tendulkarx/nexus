@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="a-ink" x1="0" y1="0" x2=".8" y2="1"><stop stop-color="#163f4a"/><stop offset=".55" stop-color="#0b1c2c"/><stop offset="1" stop-color="#0b1220"/></linearGradient>
+    <linearGradient id="a-left" x1="0" y1="1" x2="0" y2="0"><stop stop-color="#0d7f8f"/><stop offset="1" stop-color="#5ff2d6"/></linearGradient>
+    <linearGradient id="a-right" x1="0" y1="1" x2="0" y2="0"><stop stop-color="#3567e8"/><stop offset="1" stop-color="#7fd4ff"/></linearGradient>
+    <linearGradient id="a-slash" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#b6fff0"/><stop offset="1" stop-color="#4b8dff"/></linearGradient>
+  </defs>
+  <path d="M512 100C335 100 247 100 184 150S100 260 100 409V615C100 764 121 824 184 874S335 924 512 924 777 924 840 874 924 764 924 615V409C924 260 903 200 840 150S689 100 512 100Z" fill="url(#a-ink)" stroke="#9ff5e6" stroke-opacity=".25" stroke-width="5"/>
+  <rect x="270" y="270" width="130" height="484" rx="34" fill="url(#a-left)"/>
+  <rect x="624" y="270" width="130" height="484" rx="34" fill="url(#a-right)"/>
+  <path d="M270 304Q270 270 304 270H400L754 720Q754 754 720 754H624L270 304Z" fill="url(#a-slash)"/>
+</svg>
