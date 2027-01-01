@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.6.0](https://github.com/Tendulkarx/nexus/compare/v1.5.0...v1.6.0) (2027-01-01)
+
+
+### New features
+
+* **files:** compare selected files in the built-in diff
+* new app icon
+
 ## [1.5.0](https://github.com/Tendulkarx/nexus/compare/v1.4.0...v1.5.0) (2026-12-29)
 
 
