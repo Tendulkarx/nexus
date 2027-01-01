@@ -75,12 +75,8 @@ on the next release; `build/notarize.cjs` does the notarisation.
 ## Auto-update
 
 `electron-updater` checks the latest GitHub release of `Tendulkarx/nexus` for
-`latest-mac.yml`. Two things stop it working today:
-
-1. The app isn't signed (above).
-2. The repo is private, and the updater downloads anonymously. Either make the repo
-   public, publish releases to a separate public repo, or point `build.publish` at a
-   server you host.
+`latest-mac.yml`. It can't work until the app is signed (above). The updater
+downloads anonymously, so the releases also need to stay public.
 
 ## Limits
 
@@ -96,9 +92,8 @@ on the next release; `build/notarize.cjs` does the notarisation.
 - **Dependabot PRs.** Don't merge them directly, or `dependabot[bot]` becomes a
   contributor. Re-commit the change under your own name (`git commit --reset-author`,
   without the `Signed-off-by` line), open a PR for it and close Dependabot's.
-- **Runner minutes.** On a private repo, macOS minutes count 10×, so each release
-  build (~10 minutes, longer when FreeRDP isn't cached) uses a noticeable share of
-  the free allowance. CI runs on Linux for that reason.
+- **Runner minutes.** Standard runners are free while the repo is public. If it's
+  made private, macOS minutes count 10× against the free allowance.
 
 ## Building a release locally
 
