@@ -39,11 +39,12 @@ export function SplitView({
         minSize={`${minSize}%`}
         maxSize={`${maxSize}%`}
         className="min-w-0"
+        style={{ overflow: "hidden" }}
       >
         {sidebar}
       </RxPanel>
       <Separator className="w-1 rounded-full hover:bg-focus transition-colors" />
-      <RxPanel id="content" className="min-w-0 py-1.5 pr-1.5">
+      <RxPanel id="content" className="min-w-0 py-1.5 pr-1.5" style={{ overflow: "hidden" }}>
         <div className="panel h-full">{children}</div>
       </RxPanel>
     </Group>

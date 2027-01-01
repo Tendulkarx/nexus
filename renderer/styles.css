@@ -113,6 +113,11 @@
   color: var(--fg);
 }
 
+/* xterm 6 draws its own scrollbar, but xterm.css still forces a native one onto this unused element. */
+div.xterm .xterm-viewport {
+  overflow: hidden;
+}
+
 /* Transfers squeezed to its minimum: tighter rows, so the header and one whole row fit. */
 @custom-variant short-transfers (@container transfers (height < 90px));
 /* A terminal pane too short for its messages and buttons to stack. */

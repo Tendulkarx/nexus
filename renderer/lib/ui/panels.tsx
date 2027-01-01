@@ -43,11 +43,13 @@ interface PanelProps extends Omit<React.ComponentPropsWithoutRef<typeof RxPanel>
   minSize?: number;
 }
 
-export function Panel({ minSize, className, ...props }: PanelProps) {
+export function Panel({ minSize, className, style, ...props }: PanelProps) {
   return (
     <RxPanel
       minSize={minSize ? `${Math.min(40, minSize / 10)}%` : undefined}
       className={cn("min-w-0", className)}
+      // The library makes panels scroll by default; ours clip, and their content scrolls itself.
+      style={{ overflow: "hidden", ...style }}
       {...props}
     />
   );
