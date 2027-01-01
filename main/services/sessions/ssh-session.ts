@@ -169,6 +169,7 @@ export class SshSession extends BaseSession {
         abandon();
         throw new Error(
           `${host} signed you in but doesn't offer SFTP (${reason}). Use an SSH connection for its terminal.`,
+          { cause: err },
         );
       }
       hasFiles = false;

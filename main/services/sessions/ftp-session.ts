@@ -409,7 +409,7 @@ export class FtpSession extends BaseSession {
             remoteResumePartPath(remotePath, token),
           );
           temp = remoteResumePartPath(remotePath, recorded.token);
-          let partialSize: number | null = null;
+          let partialSize: number | null;
           try {
             const entries = await this.withBrowseClient((browse) => browse.list(posix.dirname(temp)));
             const knownFile = entries.find(

@@ -24,7 +24,7 @@ import type { ClientChannel, ConnectConfig } from "ssh2";
 
 /** Shows a message box as a sheet on the focused window when there is one. */
 async function askUser(options: MessageBoxOptions): Promise<number> {
-  let parent: BrowserWindow | null = null;
+  let parent: BrowserWindow | null;
   try {
     parent = BrowserWindow.getFocusedWindow();
   } catch {

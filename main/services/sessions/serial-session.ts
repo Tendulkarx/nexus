@@ -88,7 +88,7 @@ export class SerialChannel extends EventEmitter implements TerminalChannel {
     const readFd = await openAsync(device, flags | fs.constants.O_NONBLOCK).catch((err) => {
       throw describeOpenError(device, err as NodeJS.ErrnoException);
     });
-    let writeFd: number | null = null;
+    let writeFd: number;
     try {
       await runStty(readFd, baud);
       writeFd = await openAsync(device, flags);

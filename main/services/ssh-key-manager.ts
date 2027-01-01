@@ -291,6 +291,7 @@ async function importSshKeyImpl(req: SshKeyImportRequest): Promise<SshKey> {
       throw new AggregateError(
         [err, ...failures.map((failure) => failure.reason)],
         `SSH key import failed and cleanup failed for ${privateKeyPath} or ${publicKeyPath}`,
+        { cause: err },
       );
     }
     throw err;

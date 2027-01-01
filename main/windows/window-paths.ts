@@ -3,7 +3,7 @@ import { fileURLToPath, pathToFileURL } from "url";
 
 import { isAppUrl } from "./app-url.js";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const moduleDir = path.dirname(fileURLToPath(import.meta.url));
 
 /**
  * Absolute path to the built preload script.
@@ -14,7 +14,7 @@ export function getPreloadPath(): string {
   // The preload bundle is forced to CommonJS output as `index.cjs` (see
   // electron.vite.config.ts) because sandboxed preload scripts can't load
   // ESM, even from a `.mjs` file.
-  return path.join(__dirname, "..", "preload", "index.cjs");
+  return path.join(moduleDir, "..", "preload", "index.cjs");
 }
 
 /**
@@ -27,13 +27,13 @@ export async function getWindowUrl(htmlFileName: string): Promise<string> {
   if (devServerURL) {
     return `${devServerURL}/${htmlFileName}`;
   }
-  const builtPath = path.join(__dirname, "..", "renderer", htmlFileName);
+  const builtPath = path.join(moduleDir, "..", "renderer", htmlFileName);
   return pathToFileURL(builtPath).toString();
 }
 
 /** The built renderer folder (out/renderer), where production windows load from. */
 export function getRendererDir(): string {
-  return path.join(__dirname, "..", "renderer");
+  return path.join(moduleDir, "..", "renderer");
 }
 
 /** True when `url` is one of the app's own pages (dev server or out/renderer). */

@@ -196,7 +196,9 @@ export async function importConnections(request: ConnectionsImportRequest): Prom
       return coerceConnectionInput(candidate, `profile ${index + 1}`);
     } catch (err) {
       const name = typeof p?.name === "string" && p.name ? ` ("${p.name}")` : "";
-      throw new Error(`Import file has an invalid profile${name}: ${err instanceof Error ? err.message : String(err)}`);
+      throw new Error(`Import file has an invalid profile${name}: ${err instanceof Error ? err.message : String(err)}`, {
+        cause: err,
+      });
     }
   });
 

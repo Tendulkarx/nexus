@@ -368,10 +368,10 @@ export const TerminalTabs = React.memo(function TerminalTabs({
           return (
             <div key={tab.id} className={cn("absolute inset-0", !tabSelected && "hidden")}>
               <PanelGroup direction={tab.layout.direction} className="h-full">
-                {tab.layout.panes.map((paneId, order) => {
+                {tab.layout.panes.map((paneId) => {
                   const isActivePane = tab.layout.active === paneId;
                   return (
-                    <Panel key={paneId} id={paneId} order={order} minSize={120} className="min-h-0">
+                    <Panel key={paneId} id={paneId} minSize={120} className="min-h-0">
                       <div
                         className={cn(
                           "h-full",

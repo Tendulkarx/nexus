@@ -98,7 +98,7 @@ export default defineConfig({
     // noVNC uses top-level await. Production builds already target Electron's Chromium,
     // but the dev server's dependency pre-bundler defaults to older browsers and fails.
     optimizeDeps: {
-      esbuildOptions: { target: "esnext" },
+      rolldownOptions: { transform: { target: "esnext" } },
     },
     plugins: [react(), tailwindcss(), rendererCsp()],
   },
