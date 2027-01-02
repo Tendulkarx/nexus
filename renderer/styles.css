@@ -25,7 +25,9 @@
   --focus-ring: #3771e1;
   --selection: #3771e1;
   /* How much of the shell colour covers the window's vibrancy (see "Vibrancy" below). */
-  --shell-opacity: 92%;
+  --shell-opacity: 85%;
+  --toolbar-fill: #f6f7f9;
+  --toolbar-edge: #ccd5da;
 
   /* Status and category colours. Light-theme shades are dark enough for AA
      text on --bg and on their own 15% tint. */
@@ -54,6 +56,8 @@
 .dark {
   color-scheme: dark;
   --shell: #25282c;
+  --toolbar-fill: #202226;
+  --toolbar-edge: #3b3e43;
   --bg: #191a1d;
   --bg-secondary: #1f2124;
   --popover-bg: #2b2d31;
@@ -266,6 +270,21 @@ input:read-only {
 body:has([data-vibrant-sidebar]) {
   background: transparent;
   --chrome-opacity: var(--shell-opacity);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  body:has([data-vibrant-sidebar]) {
+    --chrome-opacity: 100%;
+  }
+}
+
+.toolbar-control {
+  border-radius: 6px;
+  box-shadow: inset 0 0 0 1px var(--toolbar-edge);
+}
+
+.toolbar-control:not(:hover) {
+  background-color: var(--toolbar-fill);
 }
 
 /* An inset, rounded surface on the shell. With data-focus-outline it shows a
