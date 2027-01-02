@@ -298,7 +298,10 @@ function BroadcastSwitch() {
       <Button
         variant={on ? "filled" : "transparent"}
         size="small"
-        className={cn("gap-1.5", on && "bg-support-yellow/20 hover:bg-support-yellow/30 text-primary")}
+        className={cn(
+          "gap-1.5",
+          on ? "bg-support-yellow/20 hover:bg-support-yellow/30 text-primary" : "toolbar-control",
+        )}
         aria-pressed={on}
         disabled={!on && live < 2}
         title={
@@ -445,7 +448,7 @@ export function AppShell() {
         <button
           type="button"
           onClick={() => window.dispatchEvent(new CustomEvent(OPEN_PALETTE_EVENT))}
-          className="no-drag flex flex-1 max-w-md items-center gap-2 h-7 rounded-medium px-2.5 bg-control-subtle text-xs text-secondary hover:bg-control"
+          className="toolbar-control no-drag flex flex-1 max-w-md items-center gap-2 h-7 px-2.5 text-xs text-secondary hover:bg-control"
         >
           <SearchIcon className="size-3.5" aria-hidden="true" />
           <span className="flex-1 text-left truncate">Search connections and commands</span>
@@ -459,20 +462,21 @@ export function AppShell() {
           <Button
             variant="accent"
             size="small"
-            className="gap-1.5"
+            className="gap-1.5 rounded-[6px]"
             onClick={openNewConnection}
             title={newSessionShortcut ? `New session (${formatAccelerator(newSessionShortcut)})` : "New session"}
           >
             <PlusIcon className="size-3.5" />
             New session
           </Button>
-          <ThemeToggleButton />
+          <ThemeToggleButton className="toolbar-control" />
           <Button
             variant="transparent"
             size="small"
             iconOnly
             onClick={() => void window.nexusAPI.ipc.invoke("window:openSettings")}
             aria-label="Open settings"
+            className="toolbar-control"
           >
             <SettingsIcon className="size-3.5" />
           </Button>
